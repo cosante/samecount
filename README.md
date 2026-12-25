@@ -2,7 +2,7 @@
 
 # Samecount
 
-**Your bot and your Solana program compute the same number.** Version 0.1.
+**Your bot and your Solana program compute the same number.** Version 0.1.1.
 
 Concentrated-liquidity pools, price-bin pools and perpetual margin maths, written once in
 [Blood](https://github.com/anomalyco/blood) and built three ways: a native library for a bot, a Solana program
@@ -71,6 +71,12 @@ In full, with how to reproduce: [clmm](clmm/ATTACKS.md), [bins](bins/ATTACKS.md)
 There is no interface to operate: each part is a library, a program or a command. Start with
 [tool/README.md](tool/README.md), then the README in `clmm/`, `bins/`, `perp/` or `maker/`.
 `brand/screens/match.html` and `rights.html` show the recorded runs in a browser.
+
+## Changes
+
+0.1.1, 25 December 2026: the maker's results on the bin pool were too good. Re-centring the pool had moved the
+bot's stale ranges out of the arbitrageurs' way. Fixed, every run repeated, all tables replaced: the best setting
+fell from 843.98 to 724.60 dollars over the out-of-sample days, still on assumed takers.
 
 ## How it was made
 

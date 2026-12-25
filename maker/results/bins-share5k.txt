@@ -1,2 +1,77 @@
 world: venue bins, latency 1s, share 5000 ppm, fee 400 ppm, tx 2000 micro-USDC, capital $10000 restarted every day
 fill intensity from the first 3 days: 1/k = 81 pips, A = 391544 e-6/s
+
+== fixed: 16 settings, chosen on 3 days, traded on the next
+day 4 [g=10000 half=1500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 82.87  vs-hold 34.23  fees 7.43  tx 1220 (2.44)  arb-vol 11819.08  other-vol 6774.44  drawdown 69.10  stops 0
+day 5 [g=10000 half=700 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 50.66  vs-hold 125.98  fees 23.50  tx 2058 (4.12)  arb-vol 43667.75  other-vol 15112.21  drawdown 80.52  stops 0
+day 6 [g=10000 half=700 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 69.18  vs-hold 59.89  fees 10.91  tx 893 (1.79)  arb-vol 17731.65  other-vol 9559.59  drawdown 125.92  stops 1
+day 7 [g=10000 half=300 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 81.20  vs-hold 142.86  fees 41.59  tx 2113 (4.23)  arb-vol 68592.94  other-vol 35418.75  drawdown 46.01  stops 0
+day 8 [g=10000 half=300 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 122.24  vs-hold -108.80  fees 6.46  tx 406 (0.81)  arb-vol 10040.92  other-vol 6107.19  drawdown 296.44  stops 1
+day 9 [g=10000 half=300 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 43.47  vs-hold -65.63  fees 21.86  tx 1197 (2.39)  arb-vol 32137.34  other-vol 22528.35  drawdown 240.25  stops 1
+day 10 [g=10000 half=4000 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day -1.41  vs-hold -4.74  fees 0.03  tx 1704 (3.41)  arb-vol 0.00  other-vol 83.96  drawdown 5.37  stops 0
+day 11 [g=10000 half=4000 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day -1.61  vs-hold -12.62  fees 0.44  tx 1857 (3.71)  arb-vol 1000.00  other-vol 89.97  drawdown 40.98  stops 0
+day 12 [g=10000 half=300 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 10.84  vs-hold -48.13  fees 7.16  tx 620 (1.24)  arb-vol 11521.65  other-vol 6387.05  drawdown 186.90  stops 1
+day 13 [g=10000 half=300 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 20.54  vs-hold -83.41  fees 27.00  tx 1750 (3.50)  arb-vol 45458.10  other-vol 22071.98  drawdown 299.25  stops 1
+day 14 [g=10000 half=300 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 19.27  vs-hold 47.13  fees 22.48  tx 2036 (4.07)  arb-vol 33618.05  other-vol 22622.66  drawdown 68.03  stops 0
+TOTAL fixed  vs-hold 86.75  fees 168.84  tx 15854 (31.71)  arb-vol 275587.48  other-vol 146756.16  drawdown 299.25  stops 5
+RESULT fixed: out-of-sample 86.75 over 11 days, 5 days positive; in training it showed 45.20 a day; best single setting in hindsight 190.13
+
+== avellaneda-stoikov: 24 settings, chosen on 3 days, traded on the next
+day 4 [g=100000 half=500 width=1000 requote=600 tau=100 1/k=81 floor=2000] train/day 17.08  vs-hold -12.56  fees 15.74  tx 1252 (2.50)  arb-vol 24449.90  other-vol 14943.95  drawdown 23.90  stops 0
+day 5 [g=10000 half=500 width=200 requote=600 tau=100 1/k=81 floor=2000] train/day 30.78  vs-hold 76.93  fees 49.48  tx 2089 (4.18)  arb-vol 88930.48  other-vol 34831.10  drawdown 79.34  stops 0
+day 6 [g=1000 half=500 width=1000 requote=600 tau=10 1/k=81 floor=2000] train/day 51.93  vs-hold 102.45  fees 36.52  tx 2052 (4.10)  arb-vol 63662.26  other-vol 27673.62  drawdown 50.06  stops 0
+day 7 [g=1000 half=500 width=1000 requote=600 tau=10 1/k=81 floor=2000] train/day 90.02  vs-hold 85.99  fees 27.94  tx 2076 (4.15)  arb-vol 46756.97  other-vol 23153.48  drawdown 28.30  stops 0
+day 8 [g=1000 half=500 width=1000 requote=600 tau=10 1/k=81 floor=2000] train/day 109.03  vs-hold -42.38  fees 7.27  tx 647 (1.29)  arb-vol 11167.20  other-vol 7013.37  drawdown 254.16  stops 1
+day 9 [g=1000 half=500 width=1000 requote=600 tau=10 1/k=81 floor=2000] train/day 48.69  vs-hold -1.47  fees 25.11  tx 1673 (3.35)  arb-vol 40208.57  other-vol 22609.40  drawdown 110.62  stops 1
+day 10 [g=1000 half=500 width=200 requote=600 tau=10 1/k=81 floor=2000] train/day 27.68  vs-hold -88.57  fees 23.67  tx 794 (1.59)  arb-vol 40936.09  other-vol 18266.96  drawdown 115.44  stops 1
+day 11 [g=1000 half=500 width=200 requote=600 tau=10 1/k=81 floor=2000] train/day -39.93  vs-hold 186.12  fees 47.86  tx 1858 (3.72)  arb-vol 89694.59  other-vol 29999.86  drawdown 35.70  stops 0
+day 12 [g=1000 half=500 width=200 requote=600 tau=100 1/k=81 floor=2000] train/day 60.92  vs-hold -37.85  fees 11.63  tx 605 (1.21)  arb-vol 18807.95  other-vol 10280.40  drawdown 202.77  stops 1
+day 13 [g=1000 half=500 width=200 requote=600 tau=100 1/k=81 floor=2000] train/day 35.22  vs-hold 24.83  fees 45.60  tx 1807 (3.61)  arb-vol 80148.39  other-vol 33889.25  drawdown 296.32  stops 1
+day 14 [g=1000 half=500 width=200 requote=600 tau=100 1/k=81 floor=2000] train/day 77.61  vs-hold 3.61  fees 36.44  tx 2091 (4.18)  arb-vol 55276.20  other-vol 35872.69  drawdown 88.90  stops 0
+TOTAL avellaneda-stoikov  vs-hold 297.12  fees 327.26  tx 16944 (33.89)  arb-vol 560038.59  other-vol 258534.09  drawdown 296.32  stops 5
+RESULT avellaneda-stoikov: out-of-sample 297.12 over 11 days, 6 days positive; in training it showed 46.28 a day; best single setting in hindsight 335.56
+
+== glft: 24 settings, chosen on 3 days, traded on the next
+day 4 [g=100000 half=500 width=200 requote=600 tau=30 1/k=324 floor=2000] train/day 34.48  vs-hold 13.70  fees 22.48  tx 1238 (2.48)  arb-vol 33487.09  other-vol 22759.76  drawdown 65.42  stops 0
+day 5 [g=100000 half=500 width=200 requote=600 tau=30 1/k=324 floor=2000] train/day 55.19  vs-hold 78.10  fees 49.56  tx 2077 (4.15)  arb-vol 88894.19  other-vol 35052.98  drawdown 64.66  stops 0
+day 6 [g=100000 half=500 width=1000 requote=600 tau=30 1/k=324 floor=2000] train/day 58.77  vs-hold 70.17  fees 33.90  tx 2076 (4.15)  arb-vol 58267.65  other-vol 26518.18  drawdown 95.58  stops 0
+day 7 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 90.07  vs-hold 86.00  fees 27.94  tx 2076 (4.15)  arb-vol 46756.79  other-vol 23153.00  drawdown 28.30  stops 0
+day 8 [g=10000 half=500 width=200 requote=600 tau=30 1/k=324 floor=2000] train/day 118.12  vs-hold -122.74  fees 5.83  tx 359 (0.72)  arb-vol 9812.58  other-vol 4777.48  drawdown 326.93  stops 1
+day 9 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 48.68  vs-hold -1.48  fees 25.11  tx 1673 (3.35)  arb-vol 40208.47  other-vol 22609.06  drawdown 110.63  stops 1
+day 10 [g=1000 half=500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 24.59  vs-hold -88.23  fees 23.73  tx 796 (1.59)  arb-vol 41002.89  other-vol 18342.11  drawdown 115.13  stops 1
+day 11 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -40.14  vs-hold 146.41  fees 30.94  tx 1891 (3.78)  arb-vol 58192.47  other-vol 19199.51  drawdown 39.60  stops 0
+day 12 [g=100000 half=500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 52.96  vs-hold -34.39  fees 12.23  tx 751 (1.50)  arb-vol 19044.45  other-vol 11539.31  drawdown 139.60  stops 1
+day 13 [g=100000 half=500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 30.63  vs-hold -8.19  fees 46.15  tx 1799 (3.60)  arb-vol 81167.72  other-vol 34239.98  drawdown 298.76  stops 1
+day 14 [g=100000 half=500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 60.45  vs-hold 1.69  fees 35.51  tx 2075 (4.15)  arb-vol 54417.66  other-vol 34404.45  drawdown 96.13  stops 0
+TOTAL glft  vs-hold 141.04  fees 313.38  tx 16811 (33.62)  arb-vol 531251.96  other-vol 252595.82  drawdown 326.93  stops 5
+RESULT glft: out-of-sample 141.04 over 11 days, 6 days positive; in training it showed 48.53 a day; best single setting in hindsight 360.42
+
+== glft+floor: 24 settings, chosen on 3 days, traded on the next
+day 4 [g=10000 half=500 width=200 requote=600 tau=30 1/k=81 floor=10000] train/day 95.07  vs-hold 30.35  fees 8.43  tx 1920 (3.84)  arb-vol 14476.47  other-vol 6619.82  drawdown 72.22  stops 0
+day 5 [g=10000 half=500 width=200 requote=600 tau=30 1/k=81 floor=10000] train/day 48.57  vs-hold 116.00  fees 8.31  tx 3173 (6.35)  arb-vol 14362.37  other-vol 6414.00  drawdown 87.25  stops 0
+day 6 [g=10000 half=500 width=200 requote=600 tau=30 1/k=81 floor=10000] train/day 66.59  vs-hold 45.85  fees 2.98  tx 1374 (2.75)  arb-vol 5198.17  other-vol 2258.46  drawdown 156.90  stops 1
+day 7 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 69.99  vs-hold 139.37  fees 22.23  tx 2310 (4.62)  arb-vol 35281.40  other-vol 20343.58  drawdown 61.91  stops 0
+day 8 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 104.27  vs-hold -117.70  fees 4.68  tx 418 (0.84)  arb-vol 8226.43  other-vol 3491.63  drawdown 277.33  stops 1
+day 9 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 29.14  vs-hold -29.09  fees 16.40  tx 1507 (3.01)  arb-vol 24805.80  other-vol 16230.73  drawdown 150.75  stops 1
+day 10 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -2.47  vs-hold -108.30  fees 7.43  tx 667 (1.33)  arb-vol 12271.62  other-vol 6308.53  drawdown 135.57  stops 1
+day 11 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=10000] train/day -75.95  vs-hold 34.81  fees 3.79  tx 2682 (5.36)  arb-vol 4674.40  other-vol 4805.42  drawdown 42.64  stops 0
+day 12 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -3.05  vs-hold 10.14  fees 19.62  tx 1557 (3.11)  arb-vol 31257.82  other-vol 17826.56  drawdown 87.53  stops 0
+day 13 [g=10000 half=500 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 10.03  vs-hold -76.13  fees 23.88  tx 1900 (3.80)  arb-vol 37904.30  other-vol 21819.57  drawdown 277.43  stops 1
+day 14 [g=10000 half=500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 46.03  vs-hold -23.03  fees 27.69  tx 1744 (3.49)  arb-vol 42624.55  other-vol 26636.60  drawdown 129.44  stops 1
+TOTAL glft+floor  vs-hold 22.27  fees 145.44  tx 19252 (38.50)  arb-vol 231083.34  other-vol 132754.90  drawdown 277.43  stops 6
+RESULT glft+floor: out-of-sample 22.27 over 11 days, 6 days positive; in training it showed 35.29 a day; best single setting in hindsight 169.42
+
+== passive-wide: 1 settings, chosen on 3 days, traded on the next
+day 4 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -57.37  vs-hold 57.23  fees 77.24  tx 153 (0.31)  arb-vol 170210.18  other-vol 22981.73  drawdown 72.29  stops 0
+day 5 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day 61.87  vs-hold 16.69  fees 109.76  tx 40 (0.08)  arb-vol 252017.80  other-vol 22490.74  drawdown 185.74  stops 1
+day 6 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day 46.18  vs-hold 18.72  fees 66.01  tx 23 (0.05)  arb-vol 147826.75  other-vol 17281.18  drawdown 73.12  stops 0
+day 7 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day 30.88  vs-hold -49.28  fees 84.90  tx 16 (0.03)  arb-vol 195549.94  other-vol 16774.11  drawdown 198.95  stops 1
+day 8 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -4.62  vs-hold -125.52  fees 12.87  tx 6 (0.01)  arb-vol 29711.09  other-vol 2475.21  drawdown 363.04  stops 1
+day 9 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -52.03  vs-hold 12.15  fees 72.74  tx 35 (0.07)  arb-vol 161952.41  other-vol 19982.00  drawdown 92.82  stops 0
+day 10 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -54.22  vs-hold -176.87  fees 3.52  tx 2 (0.00)  arb-vol 7457.17  other-vol 1356.88  drawdown 209.98  stops 1
+day 11 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -96.75  vs-hold 63.57  fees 32.71  tx 70 (0.14)  arb-vol 73355.85  other-vol 8458.34  drawdown 109.70  stops 1
+day 12 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -33.72  vs-hold -14.00  fees 42.04  tx 34 (0.07)  arb-vol 95400.83  other-vol 9742.40  drawdown 150.90  stops 1
+day 13 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -42.43  vs-hold -146.12  fees 100.49  tx 46 (0.09)  arb-vol 225227.11  other-vol 26095.57  drawdown 401.56  stops 1
+day 14 [g=10000 half=500 width=500 requote=200 tau=30 1/k=81 floor=2000] train/day -32.18  vs-hold -47.70  fees 7.98  tx 2 (0.00)  arb-vol 17749.69  other-vol 2215.69  drawdown 149.93  stops 1
+TOTAL passive-wide  vs-hold -391.12  fees 610.26  tx 427 (0.85)  arb-vol 1376458.82  other-vol 149853.86  drawdown 401.56  stops 8
+RESULT passive-wide: out-of-sample -391.12 over 11 days, 5 days positive; in training it showed -21.31 a day; best single setting in hindsight -391.12

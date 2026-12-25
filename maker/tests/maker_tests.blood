@@ -1,6 +1,6 @@
 namespace maker
 
-// What the bot is held to. `python3 tool/build.py maker --for test` from blood-chain/.
+// What the bot is held to. `python3 tool/build.py maker --for test` from the repository's root.
 
 priv fn cfg_of(strategy: u64) -> Config {
     Config { strategy, max_age: 3, cooldown: 5, ..base_config(Intensity { kinv: 100, a_e6: 300_000 }, 1) }
@@ -169,6 +169,21 @@ test "re-centring the bins does not move a stale ask out of the arbitrageur's wa
     // all 10 SOL were offered at about 100.3: they are gone, at that price and not at 101.5
     assert held.sol < 10_000_000
     assert held.usdc > 1_000_000_000 && held.usdc < 1_010_000_000
+}
+
+test "re-centring by itself creates and loses nothing but rounding" {
+    let w: World = test_world(BINS)
+    let v: BinVenue = bins_open(w, 100_000_000, 1000)?
+    let b: Books = Books { sol: 10_000_000_000u64, usdc: 1_000_000_000u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+    let q: Quote = Quote { bid_lo: 99_600_000u64, bid_hi: 99_800_000u64, bid_usdc: 1_000_000_000u64,
+                           ask_lo: 100_200_000u64, ask_hi: 100_400_000u64, ask_sol: 10_000_000_000u64 }
+    bins_place(mut b, mut v, q, 1000)?
+    let before: Balance = bins_holdings(b, v)?
+    recentre(mut b, mut v, w, 100_100_000, 1001)?
+    let after: Balance = bins_holdings(b, v)?
+    assert v.recentred == 1
+    assert after.sol <= before.sol && before.sol - after.sol < 1000
+    assert after.usdc <= before.usdc && before.usdc - after.usdc < 1000
 }
 
 test "a strategy that does not exist is refused" {
