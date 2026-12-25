@@ -1,0 +1,119 @@
+namespace perp
+
+// The funding rate and what a position owes. Ported from programs/drift/src/math/{funding,repeg}.rs
+// and controller/funding.rs (velocity-exchange/protocol-v2, Apache-2.0). Changed: the market's totals
+// come in as one record and go out as one, instead of being edited in place; no curve update.
+
+/// What the market's books say when funding is charged.
+@derive(Copy)
+pub struct Pool {
+    /// The venue's own net position: the sum of users' longs and shorts.
+    pub base_with_amm: W
+    pub base_long: W
+    pub base_short: W
+    pub total_fee_minus_distributions: W
+    pub total_exchange_fee: W
+    pub total_liquidation_fee: W
+    pub total_fee_withdrawn: W
+    pub net_revenue_since_last_funding: i64
+}
+
+@derive(Copy)
+pub struct Charged {
+    pub rate_long: W
+    pub rate_short: W
+    /// What the venue would gain (positive) or pay if nothing were capped.
+    pub imbalance: W
+    pub total_fee_minus_distributions: W
+    pub net_revenue_since_last_funding: i64
+}
+
+/// The hourly rate (10^-9 of quote per base) from the two time-weighted prices: their gap plus a
+/// small offset, clamped by the market's tier, spread over a day.
+pub fn funding_rate(mark_twap: i64, oracle_twap: i64, period: i64, tier: u64) -> W fails { Refusal } {
+    let span: i64 = if period > 3600 { period } else { 3600i64 }
+    let adjustment: W = idiv(u(24 * 3600), i(span))?
+    let spread: W = i64w(sub(i(mark_twap), i(oracle_twap))?)?
+    let offset: W = i64w(div(i64w(abs(i(oracle_twap)))?, u(5000))?)?
+    let with_offset: W = i64w(add(spread, offset)?)?
+    let divisor: u64 = if tier <= 1 { 33u64 } else if tier == 2 { 20u64 } else { 10u64 }
+    let limit: W = i64w(div(i(oracle_twap), u(divisor))?)?
+    // Upstream clamps with [-limit, limit], which refuses a negative limit.
+    if limit.neg { fail .Math }
+    let clamped: W = max(neg(limit), min(with_offset, limit))
+    i64w(idiv(imul(clamped, u(1000))?, adjustment)?)?
+}
+
+/// The low 64 bits of a number as two's complement: what Rust's `as i64` keeps.
+@overflow(wrap)
+priv fn as_i64(a: W) -> i64 {
+    let bits: u64 = if a.neg { 0u64 - a.lo } else { a.lo }
+    bits.to_i64()
+}
+
+priv fn payment(rate_delta: W, base: W) -> W fails { Refusal } {
+    let magnitude: W = si(muldiv_mag(abs(rate_delta), abs(base), u(1000000000))?)?
+    let negative: bool = (!base.neg && !is_zero(base)) != (rate_delta.neg || is_zero(rate_delta))
+    if negative { neg(magnitude) } else { magnitude }
+}
+
+/// The same payment in quote units.
+pub fn payment_in_quote(rate_delta: W, base: W) -> W fails { Refusal } {
+    idiv(payment(rate_delta, base)?, u(1000))?
+}
+
+priv fn fee_lower_bound(p: Pool) -> W fails { Refusal } { div(un(mul(p.total_exchange_fee, u(1))?)?, u(2))? }
+
+priv fn fee_pool(p: Pool) -> W fails { Refusal } {
+    let bound: W = un(sub(un(add(fee_lower_bound(p)?, p.total_liquidation_fee)?)?, p.total_fee_withdrawn)?)?
+    // A bound that does not fit i128 counts as zero, as upstream's unwrap_or(0) does.
+    let low: W = if bound.hi >= 0x8000_0000_0000_0000u64 { W0 } else { bound }
+    if gt(p.total_fee_minus_distributions, low) { un(isub(p.total_fee_minus_distributions, low)?)? } else { W0 }
+}
+
+priv fn rate_from_limit(limit: W, base: W) -> W fails { Refusal } {
+    if is_zero(base) { return W0 }
+    let biased: W = if limit.neg { iadd(limit, u(1))? } else { limit }
+    // 10^9 (base) * 10^9 (rate) / 10^6 (quote).
+    idiv(imul(biased, u(1000000000000u64))?, base)?
+}
+
+/// The rate each side pays. When the venue would have to pay more than a third of its fee pool,
+/// the receiving side's rate is cut.
+pub fn charge(p: Pool, rate: W) -> Charged fails { Refusal } {
+    let uncapped: W = si(neg(payment_in_quote(rate, p.base_with_amm)?))?
+    if !uncapped.neg {
+        let total: W = iadd(p.total_fee_minus_distributions, uncapped)?
+        let revenue: i64 = to_i64(add(i(p.net_revenue_since_last_funding), i(as_i64(uncapped)))?)?
+        return Charged { rate_long: rate, rate_short: rate, imbalance: uncapped, total_fee_minus_distributions: total, net_revenue_since_last_funding: revenue }
+    }
+    let limit: W = neg(idiv(si(fee_pool(p)?)?, u(3))?)
+    let capped_pnl: W = max(uncapped, limit)
+    let capped_rate: W = rate
+    if lt(uncapped, limit) {
+        let users: W = payment_in_quote(rate, if gt(rate, W0) { p.base_long } else { p.base_short })?
+        let room: W = isub(limit, si(abs(users))?)?
+        capped_rate = rate_from_limit(room, if rate.neg { p.base_long } else { p.base_short })?
+    }
+    let total: W = iadd(p.total_fee_minus_distributions, capped_pnl)?
+    if !is_zero(capped_pnl) {
+        let bound: W = si(fee_lower_bound(p)?)?
+        if lt(total, bound) { fail .Invalid }
+    }
+    let revenue: i64 = to_i64(sub(i(p.net_revenue_since_last_funding), i(as_i64(abs(capped_pnl))))?)?
+    Charged {
+        rate_long: if rate.neg { capped_rate } else { rate },
+        rate_short: if gt(rate, W0) { capped_rate } else { rate },
+        imbalance: uncapped,
+        total_fee_minus_distributions: total,
+        net_revenue_since_last_funding: revenue,
+    }
+}
+
+/// Pays or charges what a position owes and remembers where it stands.
+pub fn settle_funding(mut p: PerpPosition, m: PerpMarket) fails { Refusal } {
+    if p.base == 0 { return }
+    let cumulative: i64 = if p.base > 0 { m.cumulative_funding_long } else { m.cumulative_funding_short }
+    p.quote = to_i64(add(i(p.quote), funding_payment(i(cumulative), p)?)?)?
+    p.last_funding = cumulative
+}

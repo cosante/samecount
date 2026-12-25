@@ -1,0 +1,13 @@
+perp/ ports maths from velocity-exchange/protocol-v2 (the former public code of Drift), commit
+13e8e9b8d614f3b62e3a65a8c372c819e6529aeb, licensed under the Apache License 2.0 (LICENSE-APACHE).
+Upstream ships no NOTICE file.
+
+Ported, rewritten in Blood and changed as each file's header says:
+  core/margin.blood       math/margin.rs, math/spot_balance.rs, math/position.rs, math/funding.rs (payment),
+                          state/user.rs, state/spot_market.rs, state/perp_market.rs, state/margin_calculation.rs
+  core/oracle.blood       math/oracle.rs, state/oracle.rs (StrictOraclePrice), math/orders.rs (divergence)
+  core/funding.blood      math/funding.rs, math/repeg.rs, controller/funding.rs (the rate lines)
+  core/liquidation.blood  math/liquidation.rs, math/orders.rs (step sizes); `plan` follows controller/liquidation.rs
+
+The test oracle (oracle-rs/gen/) is cut from a checkout of upstream by oracle-rs/gen.py when the test is
+built. It is not stored in this repository.

@@ -1,0 +1,75 @@
+namespace sol
+
+// The rights. Each is a service of its own, so a function's `needs` row is the list of things it can
+// do: one that declares `needs { sol.Reads }` cannot name a write, a transfer or a call, and cannot
+// provide them to itself (only the entry point can).
+
+/// Reading account data and balances.
+pub service Reads {
+    /// Whether `a` is the program address of `tag`, the seeds and the bump.
+    fn is_pda(c: Context, a: Account, tag: [u8], seeds: Signer) -> bool;
+    fn u8(a: Account, at: u64) -> u8;
+    fn u64(a: Account, at: u64) -> u64;
+    fn key(a: Account, at: u64) -> Key;
+    fn lamports(a: Account) -> u64;
+}
+
+/// Writing account data. The account must be writable; Solana itself refuses a write to an account
+/// this program does not own.
+pub service Writes {
+    fn set_u8(a: Account, at: u64, value: u8);
+    fn set_u64(a: Account, at: u64, value: u64);
+    fn set_key(a: Account, at: u64, value: Key);
+}
+
+priv fn read_word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+priv fn write_word(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// The address of `width` bytes of account data, or the end of the transaction.
+priv fn data_at(a: Account, at: u64, width: u64) -> u64 {
+    assert at <= a.data_len && a.data_len - at >= width
+    a.at + 88 + at
+}
+
+pub layer Reads.Live: Reads needs { std.Unsafe, Cpi } {
+    fn is_pda(c: Context, a: Account, tag: [u8], seeds: Signer) -> bool {
+        Cpi.is_pda(a.at, c.program_at, tag, seeds.key_a, seeds.key_b, seeds.bump) == 1
+    }
+    fn u8(a: Account, at: u64) -> u8 {
+        std.ffi.Ptr.from_raw<u8>(data_at(a, at, 1)).read()
+    }
+    fn u64(a: Account, at: u64) -> u64 {
+        read_word(data_at(a, at, 8))
+    }
+    fn key(a: Account, at: u64) -> Key {
+        let p: u64 = data_at(a, at, 32)
+        Key { w: [read_word(p), read_word(p + 8), read_word(p + 16), read_word(p + 24)] }
+    }
+    fn lamports(a: Account) -> u64 {
+        read_word(a.at + 72)
+    }
+}
+
+pub layer Writes.Live: Writes needs { std.Unsafe } {
+    fn set_u8(a: Account, at: u64, value: u8) {
+        assert a.writable
+        std.ffi.MutPtr.from_raw<u8>(data_at(a, at, 1)).write(value)
+    }
+    fn set_u64(a: Account, at: u64, value: u64) {
+        assert a.writable
+        write_word(data_at(a, at, 8), value)
+    }
+    fn set_key(a: Account, at: u64, value: Key) {
+        assert a.writable
+        let p: u64 = data_at(a, at, 32)
+        write_word(p, value.w[0])
+        write_word(p + 8, value.w[1])
+        write_word(p + 16, value.w[2])
+        write_word(p + 24, value.w[3])
+    }
+}
+
+/// What the live layers stand on, beside `std.Unsafe` (which no bundle may carry). Holding one of these
+/// in `entrypoint`, and a function that asks for it says so in its `needs`.
+pub bundle Base = { Cpi, Sys }

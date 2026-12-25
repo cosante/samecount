@@ -1,0 +1,11 @@
+{
+  "name": "samecount",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "dependencies": {
+    "@solana/kit": "^8.7.0",
+    "@solana/web3.js": "^3.2.1",
+    "litesvm": "^1.6.5"
+  }
+}

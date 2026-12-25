@@ -1,0 +1,6 @@
+Package {
+    name: "sol"
+    ffi: Ffi {
+        symbols: ["sol_*", "bc_*"]
+    }
+}

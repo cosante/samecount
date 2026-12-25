@@ -1,0 +1,24 @@
+namespace num
+
+test "a product above 256 bits still divides back" {
+    assert (mul_div_down(MAX, MAX, MAX) ?? ZERO) == MAX
+}
+
+test "rounding up adds one only when something is left" {
+    assert (mul_div_down(from_u64(7), from_u64(3), from_u64(2)) ?? ZERO) == from_u64(10)
+    assert (mul_div_up(from_u64(7), from_u64(3), from_u64(2)) ?? ZERO) == from_u64(11)
+    assert (mul_div_up(from_u64(8), from_u64(3), from_u64(2)) ?? ZERO) == from_u64(12)
+}
+
+test "what does not fit is refused" {
+    let refused: U256 = from_u64(77)
+    assert (add(MAX, ONE) ?? refused) == refused
+    assert (sub(ZERO, ONE) ?? refused) == refused
+    assert (mul(MAX, from_u64(2)) ?? refused) == refused
+    assert (div(ONE, ZERO) ?? refused) == refused
+}
+
+test "square roots are rounded down" {
+    assert (sqrt(from_u64(99)) ?? ZERO) == from_u64(9)
+    assert (sqrt(MAX) ?? ZERO) == U256 { w: [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0u64, 0u64] }
+}

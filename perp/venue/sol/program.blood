@@ -1,0 +1,80 @@
+namespace venue_sol
+
+// venue.apply as a Solana program. It asks for no right to move tokens or call a program, so no key
+// can move money through it.
+//
+// Accounts: caller (signer), state (owned by this program), and for init and grant the oracle or agent.
+// State: [0..8] tag, owner, agent, oracle (32 bytes each from 8), 28 little-endian words from 104.
+// Data: op (1 byte), six u64 little-endian. op 100: the state account signs and the caller becomes owner.
+// A refusal is the instruction's error number; see venue/shared (plus 100).
+
+const TAG: u64 = 0x3150_5245_504cu64
+const OWNER: u64 = 8
+const AGENT: u64 = 40
+const ORACLE: u64 = 72
+const STATE: u64 = 104
+const STATE_LEN: u64 = 328
+const INIT: u64 = 100
+
+const NOBODY: sol.Key = sol.Key { w: [0u64, 0u64, 0u64, 0u64] }
+
+pub fn run(c: sol.Context) -> u64 needs { sol.Reads, sol.Writes, sol.Clock } fails { sol.Fault } {
+    let caller = c.account(0)?
+    let account = c.account(1)?
+    let op: u64 = c.u8(0)?.to_u64()
+    sol.require_signer(caller)?
+    sol.require_writable(account)?
+    sol.require_owner(account, c.program)?
+    sol.require_data(account, STATE_LEN)?
+
+    if op == INIT {
+        // The state account signs when it is opened, so nobody else can claim it first.
+        sol.require_signer(account)?
+        if sol.Reads.u64(account, 0) != 0 { fail .AlreadyInUse }
+        let oracle = c.account(2)?
+        sol.Writes.set_u64(account, 0, TAG)
+        sol.Writes.set_key(account, OWNER, caller.key)
+        sol.Writes.set_key(account, ORACLE, oracle.key)
+        return 0u64
+    }
+    if sol.Reads.u64(account, 0) != TAG { fail .WrongAccount }
+    // The owner's key first: a key that is both is the owner. An empty agent slot matches no signer.
+    let who: venue.Who = if sol.Reads.key(account, OWNER) == caller.key {
+        .Owner
+    } else if sol.Reads.key(account, AGENT) == caller.key && caller.key != NOBODY {
+        .Agent
+    } else if sol.Reads.key(account, ORACLE) == caller.key {
+        .Oracle
+    } else {
+        return venue.NOT_ALLOWED
+    }
+    let args: [u64; 6] = [0u64; 6]
+    for k in 0..6u64 {
+        if 1 + k * 8 + 8 <= c.data_len { args[k] = c.u64(1 + k * 8)? }
+    }
+    let state: [u64; 28] = [0u64; 28]
+    for k in 0..venue.WORDS { state[k] = sol.Reads.u64(account, STATE + k * 8) }
+    let before: [u64; 28] = state
+    let now = sol.Clock.now()
+    let code: u64 = venue.apply(mut state, who, op, args, now.unix_time)
+    if code != 0 { return code }
+    if op == venue.OP_GRANT {
+        let agent = c.account(2)?
+        sol.Writes.set_key(account, AGENT, agent.key)
+    }
+    if op == venue.OP_REVOKE { sol.Writes.set_key(account, AGENT, NOBODY) }
+    for k in 0..venue.WORDS { if state[k] != before[k] { sol.Writes.set_u64(account, STATE + k * 8, state[k]) } }
+    0u64
+}
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, sol.Base } {
+        provide { sol.Reads.Live, sol.Writes.Live, sol.Clock.Live } {
+            try {
+                let code: u64 = run(sol.parse(input)?)?
+                if code == 0 { 0u64 } else { code + 100 }
+            } catch { fault => fault.code() + 1000 }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "probe_native"
+    entry: "probe_native.main"
+    deps: [
+        Dep { name: "probe", source: .Path { path: "../shared" } }
+    ]
+}

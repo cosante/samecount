@@ -1,0 +1,19 @@
+namespace stylus
+
+// Arbitrum Stylus' host functions (module vm_hooks; tool/build.py turns the prefix into the module).
+// Signatures: OffchainLabs/nitro crates/stylus/src/host.rs.
+
+extern service Vm {
+    fn read_args(@ptr mut dest: [u8]) = "vm_hooks__read_args";
+    fn write_result(data: [u8]) = "vm_hooks__write_result";
+    fn storage_load(@ptr key: [u8], @ptr mut dest: [u8]) = "vm_hooks__storage_load_bytes32";
+    fn storage_cache(@ptr key: [u8], @ptr value: [u8]) = "vm_hooks__storage_cache_bytes32";
+    fn storage_flush(clear: u32) = "vm_hooks__storage_flush_cache";
+    fn msg_sender(@ptr mut dest: [u8]) = "vm_hooks__msg_sender";
+    fn msg_value(@ptr mut dest: [u8]) = "vm_hooks__msg_value";
+    fn block_timestamp() -> u64 = "vm_hooks__block_timestamp";
+    fn keccak(data: [u8], @ptr mut dest: [u8]) = "vm_hooks__native_keccak256";
+    fn emit_log(data: [u8], topics: u32) = "vm_hooks__emit_log";
+    fn call(@ptr to: [u8], data: [u8], @ptr value: [u8], gas: u64, @ptr mut return_len: [u32]) -> u8 = "vm_hooks__call_contract";
+    fn return_data(@ptr mut dest: [u8], offset: u32, size: u32) -> u32 = "vm_hooks__read_return_data";
+}

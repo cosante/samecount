@@ -1,0 +1,134 @@
+namespace perp
+
+// Properties of the two things upstream has no function for on chain or that compose its functions:
+// the liquidation price and one partial liquidation. Seeded and repeatable.
+
+@overflow(wrap)
+priv fn random(mut s: u64) -> u64 {
+    s += 0x9e3779b97f4a7c15u64
+    let z: u64 = s
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+priv fn between(mut s: u64, lo: u64, hi: u64) -> u64 { lo + random(mut s) % (hi - lo + 1) }
+
+priv fn flat(price: i64) -> Oracle {
+    Oracle { price: price, conf: 0u64, delay: 0i64, has_points: true, twap: price, twap5: price, stable: false }
+}
+
+priv fn cash() -> SpotMarket {
+    SpotMarket {
+        index: 0u64, decimals: 6u64, initial_asset_weight: 10000u64, maintenance_asset_weight: 10000u64,
+        initial_liability_weight: 10000u64, maintenance_liability_weight: 10000u64, imf_factor: 0u64, scale_initial_start: 0u64,
+        deposit_balance: 0u64, cumulative_deposit_interest: 10000000000u64, cumulative_borrow_interest: 10000000000u64, tier: 0u64,
+        oracle: flat(1000000i64),
+    }
+}
+
+priv fn market(mut s: u64, price: i64) -> PerpMarket {
+    let maintenance: u64 = between(mut s, 100, 2000)
+    PerpMarket {
+        settlement: false, expiry_price: 0i64, tier: 0u64, margin_ratio_initial: maintenance * 2, margin_ratio_maintenance: maintenance,
+        imf_factor: between(mut s, 0, 1) * between(mut s, 1, 5000), unrealized_initial_weight: between(mut s, 0, 10000),
+        unrealized_maintenance_weight: between(mut s, 0, 10000), unrealized_imf_factor: 0u64, unrealized_max_imbalance: 0u64,
+        net_user_pnl: 0i64, cumulative_funding_long: between(mut s, 0, 1000000000).to_i64(), cumulative_funding_short: 0i64,
+        liquidator_fee: between(mut s, 0, maintenance * 50), if_liquidation_fee: between(mut s, 0, maintenance * 20),
+        step_size: 1000u64, delay_override: 0i64, low_risk_delay_override: 0i64, oracle: flat(price),
+    }
+}
+
+/// A long or short of up to 100 units, entered near the price, with open orders now and then.
+priv fn position(mut s: u64, price: i64) -> PerpPosition {
+    let units: u64 = between(mut s, 1000, 100000000)
+    let base: i64 = (units * 1000).to_i64()
+    let entry: u64 = price.to_u64() * between(mut s, 80, 120) / 100
+    let paid: i64 = (units * entry / 1000000).to_i64()
+    let long: bool = between(mut s, 0, 1) == 0
+    let orders: u64 = if between(mut s, 0, 3) == 0 { between(mut s, 1, 10) } else { 0u64 }
+    let resting: i64 = if orders > 0 { (between(mut s, 0, 100000000) * 1000).to_i64() } else { 0i64 }
+    PerpPosition {
+        base: if long { base } else { 0i64 - base }, quote: if long { 0i64 - paid } else { paid }, last_funding: 0i64,
+        open_bids: resting, open_asks: 0i64 - resting, open_orders: orders, max_margin_ratio: 0u64,
+    }
+}
+
+priv fn account_with(kind: MarginType, buffer: u64, deposit: u64) -> Account fails { Refusal } {
+    let a: Account = open_account(Ask { kind: kind, strict: false, buffer: buffer, user_max_margin_ratio: 0u64 })
+    add_spot(mut a, cash(), SpotPosition { scaled_balance: deposit * 1000, ..SPOT_EMPTY }, GUARD)?
+    a
+}
+
+priv fn healthy(deposit: u64, m: PerpMarket, p: PerpPosition, price: i64) -> bool fails { Refusal } {
+    let moved: PerpMarket = m
+    moved.oracle = flat(price)
+    let a: Account = account_with(.Maintenance, 0u64, deposit)?
+    add_perp(mut a, moved, cash(), p, GUARD)?
+    a.meets_requirement()
+}
+
+test "the liquidation price is where maintenance margin stops being met" (seed: u64) {
+    let s: u64 = seed * 7919 + 1
+    let priced: u64 = 0
+    for _case in 0..200u64 {
+        let price: i64 = between(mut s, 1000000, 100000000000).to_i64()
+        let m: PerpMarket = market(mut s, price)
+        let p: PerpPosition = position(mut s, price)
+        let deposit: u64 = between(mut s, 1000000, 2000000000000)
+        let rest: Account = account_with(.Maintenance, 0u64, deposit)?
+        let found: Prices = liquidation_prices(rest, m, cash(), p, GUARD)?
+        if found.now {
+            assert !healthy(deposit, m, p, price)?
+        } else {
+            priced += 1
+            if found.below > 0 { assert !healthy(deposit, m, p, found.below)? && healthy(deposit, m, p, found.below + 1i64)? }
+            if found.above > 0 { assert !healthy(deposit, m, p, found.above)? && healthy(deposit, m, p, found.above - 1i64)? }
+            // Anywhere else on the line: healthy exactly between the two.
+            for _k in 0..20u64 {
+                let x: i64 = between(mut s, 1, price.to_u64() * 4).to_i64()
+                let inside: bool = (found.below == 0 || x > found.below) && (found.above == 0 || x < found.above)
+                assert healthy(deposit, m, p, x)? == inside
+            }
+        }
+    }
+    assert priced > 0
+}
+
+test "a partial liquidation narrows the shortage and never takes more than is held" (seed: u64) {
+    let s: u64 = seed * 104729 + 3
+    let done: u64 = 0
+    for _case in 0..400u64 {
+        let price: i64 = between(mut s, 1000000, 100000000000).to_i64()
+        let m: PerpMarket = market(mut s, price)
+        let p: PerpPosition = position(mut s, price)
+        let deposit: u64 = between(mut s, 1000000, 500000000000)
+        let buffer: u64 = between(mut s, 1, 200)
+        let a: Account = account_with(.Maintenance, buffer, deposit)?
+        add_perp(mut a, m, cash(), p, GUARD)?
+        let slot: u64 = between(mut s, 0, 3000)
+        let clock: Clock = Clock { slot: slot, last_active_slot: 0u64, initial_share: between(mut s, 100, 10000), duration: between(mut s, 1, 1000), margin_freed: 0u64, being_liquidated: false }
+        let max: u64 = 0xffff_ffff_ffffu64
+        let out: Plan = plan(a, m, 1000000i64, p, max, clock)?
+        if is_zero(a.shortage()?) { assert out.base == 0 }
+        if out.base > 0 {
+            let held: u64 = abs(i(p.base)).lo
+            assert out.base <= held && out.base % m.step_size == 0
+            assert abs(i(out.position.base)).lo == held - out.base
+            let after: Account = account_with(.Maintenance, buffer, deposit)?
+            add_perp(mut after, m, cash(), out.position, GUARD)?
+            // A solvent account whose margin ratio exceeds the fees ends closer to safety.
+            let fees: u64 = liquidation_fee(m.liquidator_fee, max_liquidation_fee(m)?, 0u64, slot)? + m.if_liquidation_fee
+            if gt(a.total_collateral, W0) && fees < (margin_ratio(m, abs(i(p.base)), .Maintenance)? + buffer) * 100 && m.unrealized_maintenance_weight == 10000 {
+                assert le(after.shortage()?, a.shortage()?)
+            }
+            done += 1
+        }
+    }
+    assert done > 0
+}
+
+test "the daily bound is the limit times band over one minus band, rounded up" {
+    assert to_u64(worst_day_loss(50u64, 5000000000u64)?)? == 25125629
+    assert to_u64(worst_day_loss(1000u64, 9u64)?)? == 1
+}

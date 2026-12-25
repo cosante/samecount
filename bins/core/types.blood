@@ -1,0 +1,129 @@
+namespace bins
+
+/// The number of bins one pool covers: ids base .. base + count - 1.
+pub const WINDOW: u64 = 32
+
+/// Why an operation is refused. `code` is what a transaction reports.
+@derive(Copy, Eq)
+pub enum Fault {
+    BadParams
+    PriceRange
+    OutsideWindow
+    WrongSide
+    TooSmall
+    Overflow
+    NoShares
+    Slippage
+}
+
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .BadParams => 200
+        .PriceRange => 201
+        .OutsideWindow => 202
+        .WrongSide => 203
+        .TooSmall => 204
+        .Overflow => 205
+        .NoShares => 206
+        .Slippage => 207
+    }
+}
+
+/// The fixed settings of a pool. Names and meaning as in LB section 3.6 and Meteora "DLMM Formulas".
+@derive(Copy)
+pub struct Params {
+    pub bin_step: u64
+    pub base_factor: u64
+    pub var_control: u64
+    pub filter_period: u64
+    pub decay_period: u64
+    pub reduction: u64
+    pub max_va: u64
+}
+
+/// The volatility accumulator and its references (LB section 4.3.3).
+@derive(Copy)
+pub struct Volatility {
+    pub va: u64
+    pub vr: u64
+    pub ir: u64
+    pub last: u64
+}
+
+/// One price bin: its reserves and the shares issued against them.
+@derive(Copy)
+pub struct Bin {
+    pub price: num.U256
+    pub x: u64
+    pub y: u64
+    pub supply: u64
+}
+
+pub const EMPTY_BIN: Bin = Bin { price: num.ZERO, x: 0u64, y: 0u64, supply: 0u64 }
+
+@derive(Copy)
+pub struct Pool {
+    pub params: Params
+    pub vol: Volatility
+    pub base: u64
+    pub count: u64
+    pub active: u64
+    pub bins: [Bin; 32]
+}
+
+/// A pool value with nothing in it, to be filled by `init`. A pool is about 2 KiB: it is filled in
+/// place and passed by reference, because a WebAssembly stack is 16 KiB and a Solana frame 4 KiB.
+pub fn blank() -> Pool {
+    Pool {
+        params: Params { bin_step: 0u64, base_factor: 0u64, var_control: 0u64, filter_period: 0u64, decay_period: 0u64, reduction: 0u64, max_va: 0u64 },
+        vol: Volatility { va: 0u64, vr: 0u64, ir: 0u64, last: 0u64 },
+        base: 0u64, count: 0u64, active: 0u64, bins: [EMPTY_BIN; 32],
+    }
+}
+
+/// Makes a `blank` pool an empty one of `count` bins starting at id `base`, trading now at `active`.
+/// The price of the first bin is `price_of(base)`; each next one is the previous times the ratio,
+/// rounded down.
+pub fn init(mut pool: Pool, params: Params, base: u64, count: u64, active: u64, now: u64) fails { Fault, num.MathError } {
+    check_params(params)?
+    if count == 0 || count > WINDOW || base > 2 * ZERO_ID || active < base || active - base >= count {
+        fail Fault.BadParams
+    }
+    let ratio: num.U256 = ratio_of(params.bin_step)?
+    let price: num.U256 = price_of(params.bin_step, base)?
+    for k in 0..count {
+        pool.bins[k] = Bin { price: price, x: 0u64, y: 0u64, supply: 0u64 }
+        price = num.mul_div_down(price, ratio, one_q64())?
+    }
+    // The last price must still be in range.
+    let _ = price_of(params.bin_step, base + count - 1)?
+    pool.params = params
+    pool.vol = Volatility { va: 0u64, vr: 0u64, ir: active, last: now }
+    pool.base = base
+    pool.count = count
+    pool.active = active
+}
+
+/// `blank` and `init` in one, for native programs, whose stacks are large.
+pub fn open(params: Params, base: u64, count: u64, active: u64, now: u64) -> Pool fails { Fault, num.MathError } {
+    let pool: Pool = blank()
+    init(mut pool, params, base, count, active, now)?
+    pool
+}
+
+pub fn check_params(p: Params) fails { Fault } {
+    if p.bin_step == 0 || p.bin_step > MAX_BIN_STEP { fail Fault.BadParams }
+    if p.base_factor > 65535 || p.var_control > 1_000_000 || p.max_va > 2_000_000 { fail Fault.BadParams }
+    if p.filter_period > p.decay_period || p.decay_period > 65535 || p.reduction > 10000 { fail Fault.BadParams }
+}
+
+/// Where bin `id` sits in `bins`.
+pub fn index_of(pool: Pool, id: u64) -> u64 fails { Fault } {
+    if id < pool.base || id - pool.base >= pool.count { fail Fault.OutsideWindow }
+    id - pool.base
+}
+
+pub fn add_u64(a: u64, b: u64) -> u64 fails { Fault } {
+    if a > std.u64.MAX - b { fail Fault.Overflow }
+    a + b
+}

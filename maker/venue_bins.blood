@@ -1,0 +1,204 @@
+namespace maker
+
+// The bin venue IS bins/: its pool value, shares, composition fee and swap loop. A bins pool covers
+// 32 bins (10 bp each here, about +-1.6 %), so when the price comes within six bins of an edge the
+// simulation closes it and opens a new one around the price, with everyone back in. That re-centring
+// is an artefact of the simulation and is counted.
+
+pub const BIN_STEP: u64 = 10
+priv const LN_STEP_E9: u64 = 999_500    // ln(1.001) * 1e9
+priv const COUNT: u64 = 32
+priv const EDGE: u64 = 6
+
+pub struct BinVenue {
+    pub pool: bins.Pool
+    pub ours: [u64; 32]       // shares
+    pub others: [u64; 32]
+    pub quote: Quote          // the ranges we last asked for
+    pub recentred: u64
+}
+
+/// The bin whose price is the largest one not above `p` micro-USDC per SOL.
+pub fn bin_of(p: u64) -> u64 {
+    // the raw price p / 1e9 is below one for any SOL price under $1000
+    let below: u64 = ln_e9(scale(E9, E9, p))
+    bins.ZERO_ID - (below + LN_STEP_E9 - 1) / LN_STEP_E9
+}
+
+priv fn params(fee_ppm: u64) -> bins.Params {
+    bins.Params { bin_step: BIN_STEP, base_factor: fee_ppm * 1000 / (BIN_STEP * 10), var_control: 0, filter_period: 30,
+                  decay_period: 600, reduction: 5000, max_va: 350_000 }
+}
+
+priv fn build(w: World, price: u64, now: u64) -> BinVenue fails { bins.Fault, num.MathError } {
+    let active: u64 = bin_of(price)
+    let pool: bins.Pool = bins.open(params(w.fee_ppm), active - COUNT / 2, COUNT, active, now)?
+    let v: BinVenue = BinVenue { pool, ours: [0u64; 32], others: [0u64; 32], quote: NO_QUOTE, recentred: 0 }
+    // the same value per unit of price as `others` over +-10 % has
+    let side: u64 = scale(w.others / 2, COUNT * BIN_STEP, 2000)
+    let _ = bins.add_shape(mut v.pool, mut v.others, v.pool.base, v.pool.base + COUNT - 1, bins.SPOT,
+                           scale(side, E9, price), side, now)?
+    v
+}
+
+pub fn bins_open(w: World, price: u64, now: u64) -> BinVenue fails { bins.Fault, num.MathError } { build(w, price, now)? }
+
+pub fn bins_holdings(b: Books, v: BinVenue) -> Balance fails { num.MathError } {
+    let out: Balance = Balance { sol: b.sol, usdc: b.usdc }
+    for k in 0..COUNT {
+        if v.ours[k] == 0 { continue }
+        let bin: bins.Bin = v.pool.bins[k]
+        out.sol += bins.pro_rata(bin.x, v.ours[k], bin.supply)?
+        out.usdc += bins.pro_rata(bin.y, v.ours[k], bin.supply)?
+    }
+    out
+}
+
+priv fn pull(mut b: Books, mut v: BinVenue) fails { bins.Fault, num.MathError } {
+    for k in 0..COUNT {
+        if v.ours[k] == 0 { continue }
+        let got: bins.Amounts = bins.remove(mut v.pool, v.pool.base + k, v.ours[k])?
+        v.ours[k] = 0
+        b.sol += got.x
+        b.usdc += got.y
+    }
+}
+
+/// Puts one side over the bins `lo ..= hi`, moved as needed to stay on its side of the active bin
+/// (post only, so no composition fee) and cut to the pool's window.
+priv fn put_side(mut b: Books, mut v: BinVenue, lo: u64, hi: u64, ask: bool, size: u64, now: u64) fails { bins.Fault, num.MathError } {
+    let first: u64 = v.pool.base
+    let last: u64 = v.pool.base + COUNT - 1
+    let active: u64 = v.pool.active
+    let width: u64 = if hi > lo { hi - lo } else { 0u64 }
+    let from: u64 = if ask { higher(lo, active + 1) } else { higher(lower(hi, active - 1) - width, first) }
+    let to: u64 = if ask { lower(from + width, last) } else { lower(hi, active - 1) }
+    let amount: u64 = lower(size, if ask { b.sol } else { b.usdc })
+    if from > to || from < first || to > last || amount < 10_000 { return }
+    let used: bins.Amounts = bins.add_shape(mut v.pool, mut v.ours, from, to, bins.SPOT,
+        if ask { amount } else { 0u64 }, if ask { 0u64 } else { amount }, now)?
+    b.sol -= used.x
+    b.usdc -= used.y
+}
+
+pub fn bins_place(mut b: Books, mut v: BinVenue, q: Quote, now: u64) fails { bins.Fault, num.MathError } {
+    pull(mut b, mut v)?
+    v.quote = q
+    if q.bid_usdc > 0 { put_side(mut b, mut v, bin_of(q.bid_lo), bin_of(q.bid_hi), false, q.bid_usdc, now)? }
+    if q.ask_sol > 0 { put_side(mut b, mut v, bin_of(q.ask_lo), bin_of(q.ask_hi), true, q.ask_sol, now)? }
+}
+
+/// One swap of at most `amount` that ends in bin `k`, and our share of it in the books.
+priv fn hit_bin(mut b: Books, mut v: BinVenue, k: u64, sol_in: bool, amount: u64, fair: u64, arb: bool, now: u64) -> bins.Trade
+    fails { bins.Fault, num.MathError } {
+    let before: bins.Bin = v.pool.bins[k]
+    let done: bins.Trade = bins.swap(mut v.pool, sol_in, amount, 0u64, now)?
+    if v.ours[k] != 0 {
+        let after: bins.Bin = v.pool.bins[k]
+        let usdc: u64 = if after.y > before.y { after.y - before.y } else { before.y - after.y }
+        let ours: u64 = bins.pro_rata(usdc, v.ours[k], before.supply)?
+        if arb { b.traded_arb += ours } else { b.traded_other += ours }
+        let fee: u64 = bins.pro_rata(done.fee, v.ours[k], before.supply)?
+        b.fees += if sol_in { scale(fee, fair, E9) } else { fee }
+    }
+    done
+}
+
+/// The input, fee included, that empties bin `k` of the token the trader is buying.
+priv fn to_empty(v: BinVenue, k: u64, sol_in: bool, now: u64) -> u64 fails { bins.Fault, num.MathError } {
+    let bin: bins.Bin = v.pool.bins[k]
+    let need: num.U256 = if sol_in {
+        num.mul_div_up(num.from_u64(bin.y), bins.one_q64(), bin.price)?
+    } else {
+        num.mul_div_up(num.from_u64(bin.x), bin.price, bins.one_q64())?
+    }
+    let net: u64 = num.to_u64(need)?
+    net + num.to_u64(bins.fee_on_top(net, bins.rate_now(v.pool, now)?)?)?
+}
+
+priv fn price_q64(p: u64) -> num.U256 fails { num.MathError } {
+    num.mul_div_down(num.from_u64(p), bins.one_q64(), num.from_u64(E9))?
+}
+
+/// Takers walk the bins from the active one while the bin's price is on the good side of `limit`.
+/// `lamports` is what they want to buy (`sol_in` false) or sell; arbitrageurs pass no bound on it.
+priv fn walk_bins(mut b: Books, mut v: BinVenue, sol_in: bool, lamports: u64, limit: u64, fair: u64, arb: bool, now: u64)
+    fails { bins.Fault, num.MathError } {
+    let bound: num.U256 = price_q64(limit)?
+    let left: u64 = lamports
+    let start: u64 = v.pool.active - v.pool.base
+    let steps: u64 = if sol_in { start + 1 } else { COUNT - start }
+    for n in 0..steps {
+        if left < 100_000 { return }
+        let k: u64 = if sol_in { start - n } else { start + n }
+        let bin: bins.Bin = v.pool.bins[k]
+        let reserve: u64 = if sol_in { bin.y } else { bin.x }
+        if reserve < 1000 { continue }
+        if (sol_in && !num.lt(bound, bin.price)) || (!sol_in && !num.lt(bin.price, bound)) { return }
+        let amount: u64 = if sol_in {
+            lower(left, to_empty(v, k, true, now)?)
+        } else if left >= bin.x {
+            to_empty(v, k, false, now)?
+        } else {
+            let net: u64 = num.to_u64(num.mul_div_up(num.from_u64(left), bin.price, bins.one_q64())?)?
+            net + num.to_u64(bins.fee_on_top(net, bins.rate_now(v.pool, now)?)?)?
+        }
+        if amount < 1000 { return }
+        let done: bins.Trade = hit_bin(mut b, mut v, k, sol_in, amount, fair, arb, now)?
+        let got: u64 = if sol_in { done.used } else { done.out }
+        left = if got >= left { 0u64 } else { left - got }
+    }
+}
+
+priv fn arbitrage(mut b: Books, mut v: BinVenue, w: World, fair: u64, now: u64) fails { bins.Fault, num.MathError } {
+    let endless: u64 = 1u64 << 50
+    walk_bins(mut b, mut v, false, endless, fair * 1_000_000 / (1_000_000 + w.fee_ppm), fair, true, now)?
+    walk_bins(mut b, mut v, true, endless, fair * 1_000_000 / (1_000_000 - w.fee_ppm), fair, true, now)?
+}
+
+/// A new pool around `fair` with what each of our bins holds put back into the bin of the same price.
+/// Nothing is refilled and nothing is re-quoted; what the new pool cannot take stays in the wallet.
+priv fn recentre(mut b: Books, mut v: BinVenue, w: World, fair: u64, now: u64) fails { bins.Fault, num.MathError } {
+    let next: BinVenue = build(w, fair, now)?
+    next.quote = v.quote
+    next.recentred = v.recentred + 1
+    for k in 0..COUNT {
+        if v.ours[k] == 0 { continue }
+        let id: u64 = v.pool.base + k
+        let got: bins.Amounts = bins.remove(mut v.pool, id, v.ours[k])?
+        b.sol += got.x
+        b.usdc += got.y
+        if id < next.pool.base || id >= next.pool.base + COUNT { continue }
+        let x: u64 = if id >= next.pool.active { got.x } else { 0u64 }
+        let y: u64 = if id <= next.pool.active { got.y } else { 0u64 }
+        if x < 10_000 && y < 10_000 { continue }
+        let used: bins.Amounts = bins.add_shape(mut next.pool, mut next.ours, id, id, bins.SPOT, x, y, now)?
+        b.sol -= used.x
+        b.usdc -= used.y
+    }
+    v = next
+}
+
+pub fn bins_trade(mut b: Books, mut v: BinVenue, w: World, tick: Tick, fair: u64) fails { bins.Fault, num.MathError } {
+    let now: u64 = tick.t
+    // the arbitrageurs come first, on the pool our stale ranges stand in: re-centring must not move
+    // them out of harm's way
+    arbitrage(mut b, mut v, w, fair, now)?
+    let centre: u64 = bin_of(fair)
+    if centre < v.pool.base + EDGE || centre > v.pool.base + COUNT - 1 - EDGE {
+        recentre(mut b, mut v, w, fair, now)?
+        arbitrage(mut b, mut v, w, fair, now)?
+    }
+    let buys: u64 = (tick.buy[0] + tick.buy[1] + tick.buy[2]) * w.share_ppm
+    let sells: u64 = (tick.sell[0] + tick.sell[1] + tick.sell[2]) * w.share_ppm
+    let reach: u64 = w.fee_ppm + w.tolerance
+    let above: u64 = fair * (1_000_000 + reach) / 1_000_000
+    let below: u64 = fair * (1_000_000 - reach) / 1_000_000
+    if buys > sells {
+        walk_bins(mut b, mut v, true, sells, below, fair, false, now)?
+        walk_bins(mut b, mut v, false, buys, above, fair, false, now)?
+    } else {
+        walk_bins(mut b, mut v, false, buys, above, fair, false, now)?
+        walk_bins(mut b, mut v, true, sells, below, fair, false, now)?
+    }
+}

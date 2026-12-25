@@ -1,0 +1,11 @@
+Package {
+    name: "cost_stylus"
+    entry: "cost_stylus.main"
+    ffi: Ffi { symbols: ["vm_hooks__*", "user_entrypoint"] }
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../.." }
+        }
+    ]
+}

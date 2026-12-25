@@ -1,0 +1,83 @@
+namespace bins
+
+// Liquidity shapes over a range of bins: Spot (uniform), Curve (most near the price) and Bid-Ask
+// (most at the edges). The three names and their description are Meteora's ("DLMM Strategies and Use
+// Cases"); no document gives weights, so the weights here are ours: 1, r + 1 - d and d + 1, where d
+// is a bin's distance from the active bin and r the largest distance in the range. X goes to the
+// active bin and above, Y to the active bin and below.
+
+pub const SPOT: u64 = 0u64
+pub const CURVE: u64 = 1u64
+pub const BID_ASK: u64 = 2u64
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn weight(shape: u64, d: u64, r: u64) -> u64 {
+    if shape == SPOT { 1u64 } else if shape == CURVE { r + 1 - d } else { d + 1 }
+}
+
+priv fn part(total: u64, w: u64, sum: u64) -> u64 fails { num.MathError } {
+    if sum == 0 { return 0u64 }
+    pro_rata(total, w, sum)?
+}
+
+/// Spreads up to `amount_x` and `amount_y` over bins `lo ..= hi` and adds the shares to `owned`
+/// (indexed like `pool.bins`). Returns what was actually taken: each bin's part is rounded down.
+pub fn add_shape(mut pool: Pool, mut owned: [u64], lo: u64, hi: u64, shape: u64, amount_x: u64, amount_y: u64, now: u64) -> Amounts
+    fails { Fault, num.MathError } {
+    if shape > BID_ASK || lo > hi { fail Fault.BadParams }
+    let first: u64 = index_of(pool, lo)?
+    let last: u64 = index_of(pool, hi)?
+    let far_lo: u64 = distance(lo, pool.active)
+    let far_hi: u64 = distance(hi, pool.active)
+    let r: u64 = if far_lo > far_hi { far_lo } else { far_hi }
+    let sum_x: u64 = 0
+    let sum_y: u64 = 0
+    for k in first..(last + 1) {
+        let id: u64 = pool.base + k
+        let w: u64 = weight(shape, distance(id, pool.active), r)
+        if id >= pool.active { sum_x += w }
+        if id <= pool.active { sum_y += w }
+    }
+    let rate: u64 = rate_now(pool, now)?
+    let used_x: u64 = 0
+    let used_y: u64 = 0
+    for k in first..(last + 1) {
+        let id: u64 = pool.base + k
+        let w: u64 = weight(shape, distance(id, pool.active), r)
+        let dx: u64 = if id >= pool.active { part(amount_x, w, sum_x)? } else { 0u64 }
+        let dy: u64 = if id <= pool.active { part(amount_y, w, sum_y)? } else { 0u64 }
+        if dx == 0 && dy == 0 { continue }
+        let shares: u64 = add_at(mut pool, id, dx, dy, rate)?
+        owned[k] = add_u64(owned[k], shares)?
+        used_x += dx
+        used_y += dy
+    }
+    if used_x == 0 && used_y == 0 { fail Fault.TooSmall }
+    Amounts { x: used_x, y: used_y }
+}
+
+/// Removes `bps` ten-thousandths of the owner's shares in every bin of `lo ..= hi`.
+pub fn remove_range(mut pool: Pool, mut owned: [u64], lo: u64, hi: u64, bps: u64) -> Amounts fails { Fault, num.MathError } {
+    if bps == 0 || bps > 10000 || lo > hi { fail Fault.BadParams }
+    let first: u64 = index_of(pool, lo)?
+    let last: u64 = index_of(pool, hi)?
+    let out_x: u64 = 0
+    let out_y: u64 = 0
+    let burned: u64 = 0
+    for k in first..(last + 1) {
+        let shares: u64 = if bps == 10000 {
+            owned[k]
+        } else {
+            num.to_u64(num.mul_div_down(num.from_u64(owned[k]), num.from_u64(bps), num.from_u64(10000u64))?)?
+        }
+        if shares == 0 { continue }
+        let got: Amounts = remove(mut pool, pool.base + k, shares)?
+        owned[k] -= shares
+        burned = add_u64(burned, 1u64)?
+        out_x = add_u64(out_x, got.x)?
+        out_y = add_u64(out_y, got.y)?
+    }
+    if burned == 0 { fail Fault.NoShares }
+    Amounts { x: out_x, y: out_y }
+}

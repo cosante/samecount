@@ -1,0 +1,7 @@
+/out/
+/.tmp/
+/data/raw/
+/data/*.bin
+!/data/sample-*.bin
+/.stage/
+/.blood/

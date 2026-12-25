@@ -1,0 +1,11 @@
+Package {
+    name: "venue_sol"
+    entry: "venue_sol.main"
+    ffi: Ffi {
+        symbols: ["entrypoint"]
+    }
+    deps: [
+        Dep { name: "sol", source: .Path { path: "../../../chain/sol" }, allow_ffi: true },
+        Dep { name: "venue", source: .Path { path: "../shared" } }
+    ]
+}

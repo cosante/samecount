@@ -1,0 +1,422 @@
+namespace perp
+
+// Cross margin: collateral with weights, open profit, initial and maintenance requirement.
+// Ported from programs/drift/src/math/{margin,spot_balance,position,funding}.rs and state/{user,
+// spot_market,perp_market,margin_calculation}.rs of velocity-exchange/protocol-v2 (Apache-2.0).
+// Changed: Blood; no isolated positions, high leverage mode, prediction markets, pools or fee
+// discounts; one position is added at a time, so no market map has to exist.
+
+const SPOT_PRECISION: u64 = 10000u64
+const BASE_TO_QUOTE: u64 = 1000000000u64
+const PRICE_ONE: u64 = 1000000u64
+const OPEN_ORDER_MARGIN: u64 = 10000u64
+const MAX_UPNL_INITIAL: u64 = 100000000u64
+const MAX_OPEN_ORDERS: u64 = 32u64
+
+// ---------------------------------------------------------------- weights
+
+/// A liability weight raised for size. `size` has nine decimals.
+pub fn size_premium_weight(size: W, imf: u64, weight: u64, precision: u64, bounded: bool) -> u64 fails { Refusal } {
+    if imf == 0 { return weight }
+    let root: W = isqrt(un(add(un(mul(size, u(10))?)?, u(1))?)?)?
+    let numerator: W = un(sub(u(weight), u(weight / 5))?)?
+    let step: W = un(div(un(mul(root, u(imf))?)?, u(100000000000u64 / precision))?)?
+    let premium: u64 = to_u32(un(add(numerator, step)?)?)?
+    if bounded && weight > premium { weight } else { premium }
+}
+
+/// An asset weight lowered for size.
+pub fn size_discount_weight(size: W, imf: u64, weight: u64) -> u64 fails { Refusal } {
+    if imf == 0 { return weight }
+    let root: W = isqrt(un(add(un(mul(size, u(10))?)?, u(1))?)?)?
+    let top: W = u(1100000u64 * 10000u64)
+    let divisor: W = un(add(u(1000000), un(div(un(mul(root, u(imf))?)?, u(100000))?)?)?)?
+    let discounted: u64 = to_u32(div(top, divisor)?)?
+    if weight < discounted { weight } else { discounted }
+}
+
+// ---------------------------------------------------------------- spot
+
+/// Scaled balance to token units, at the market's cumulative interest.
+pub fn token_amount(balance: u64, m: SpotMarket, borrow: bool) -> W fails { Refusal } {
+    if m.decimals > 19 { fail .Math }
+    let precision: W = pow10(19 - m.decimals)?
+    if borrow {
+        div_ceil(un(mul(u(balance), u(m.cumulative_borrow_interest))?)?, precision)?
+    } else {
+        div(un(mul(u(balance), u(m.cumulative_deposit_interest))?)?, precision)?
+    }
+}
+
+/// Signed: a borrow is negative.
+pub fn signed_token_amount(p: SpotPosition, m: SpotMarket) -> W fails { Refusal } {
+    let amount: W = si(token_amount(p.scaled_balance, m, p.borrow)?)?
+    if p.borrow { neg(amount) } else { amount }
+}
+
+/// Quote value of a token amount at a price, rounded against the holder.
+pub fn token_value(amount: W, decimals: u64, price: i64) -> W fails { Refusal } {
+    if is_zero(amount) { return W0 }
+    let precision: W = si(pow10(decimals)?)?
+    let priced: W = imul(amount, i(price))?
+    if priced.neg { si(div_floor(priced, precision)?)? } else { idiv(priced, precision)? }
+}
+
+priv fn strict_value(amount: W, decimals: u64, s: Strict) -> W fails { Refusal } {
+    if is_zero(amount) { return W0 }
+    let price: i64 = if amount.neg { s.max() } else { s.min() }
+    token_value(amount, decimals, price)?
+}
+
+priv fn size_in_base(m: SpotMarket, size: W) -> W fails { Refusal } {
+    let precision: W = pow10(m.decimals)?
+    if gt(precision, u(BASE_TO_QUOTE)) {
+        div(size, div(precision, u(BASE_TO_QUOTE))?)?
+    } else {
+        div(un(mul(size, u(BASE_TO_QUOTE))?)?, precision)?
+    }
+}
+
+priv fn scaled_initial_weight(m: SpotMarket, price: i64) -> u64 fails { Refusal } {
+    if m.scale_initial_start == 0 { return m.initial_asset_weight }
+    let deposits: W = token_amount(m.deposit_balance, m, false)?
+    let value: W = un(token_value(si(deposits)?, m.decimals, price)?)?
+    if lt(value, u(m.scale_initial_start)) { return m.initial_asset_weight }
+    to_u32(div(un(mul(u(m.initial_asset_weight), u(m.scale_initial_start))?)?, value)?)?
+}
+
+pub fn asset_weight(m: SpotMarket, size: W, price: i64, kind: MarginType) -> u64 fails { Refusal } {
+    let units: W = size_in_base(m, size)?
+    let weight: u64 = match kind {
+        .Initial => scaled_initial_weight(m, price)?,
+        .Fill => to_u32(add(u(scaled_initial_weight(m, price)?), u(m.maintenance_asset_weight))?)? / 2,
+        .Maintenance => m.maintenance_asset_weight,
+    }
+    let sized: u64 = size_discount_weight(units, m.imf_factor, weight)?
+    if sized < weight { sized } else { weight }
+}
+
+pub fn liability_weight(m: SpotMarket, size: W, kind: MarginType) -> u64 fails { Refusal } {
+    let units: W = size_in_base(m, size)?
+    let weight: u64 = match kind {
+        .Initial => m.initial_liability_weight,
+        .Fill => to_u32(add(u(m.initial_liability_weight), u(m.maintenance_liability_weight))?)? / 2,
+        .Maintenance => m.maintenance_liability_weight,
+    }
+    let sized: u64 = size_premium_weight(units, m.imf_factor, weight, SPOT_PRECISION, true)?
+    if sized > weight { sized } else { weight }
+}
+
+/// The balance and the quote it would spend or receive if the open orders of one side filled.
+@derive(Copy)
+struct Sim {
+    token_amount: W
+    orders_value: W
+    token_value: W
+    weighted: W
+    contribution: W
+}
+
+priv fn weighted_value(m: SpotMarket, amount: W, value: W, price: i64, kind: MarginType) -> W fails { Refusal } {
+    let weight: u64 = if gt(value, W0) {
+        asset_weight(m, abs(amount), price, kind)?
+    } else if value.neg {
+        liability_weight(m, abs(amount), kind)?
+    } else {
+        return W0
+    }
+    idiv(imul(value, u(weight))?, u(SPOT_PRECISION))?
+}
+
+priv fn side(m: SpotMarket, amount: W, value: W, open: i64, s: Strict, kind: MarginType) -> Sim fails { Refusal } {
+    let orders: W = token_value(neg(i(open)), m.decimals, s.max())?
+    let after: W = iadd(amount, i(open))?
+    let after_value: W = iadd(value, si(neg(orders))?)?
+    let weighted: W = weighted_value(m, after, after_value, s.current, kind)?
+    Sim { token_amount: after, orders_value: orders, token_value: after_value, weighted: weighted, contribution: iadd(weighted, orders)? }
+}
+
+/// Upstream's get_worst_case_fill_simulation: whichever of "all bids fill" and "all asks fill" leaves
+/// less free collateral.
+priv fn worst_fill(p: SpotPosition, m: SpotMarket, amount: W, s: Strict, kind: MarginType) -> Sim fails { Refusal } {
+    let value: W = strict_value(amount, m.decimals, s)?
+    if p.open_bids == 0 && p.open_asks == 0 {
+        let weighted: W = weighted_value(m, amount, value, s.current, kind)?
+        return Sim { token_amount: amount, orders_value: W0, token_value: value, weighted: weighted, contribution: weighted }
+    }
+    let bids: Sim = side(m, amount, value, p.open_bids, s, kind)?
+    let asks: Sim = side(m, amount, value, p.open_asks, s, kind)?
+    if le(asks.contribution, bids.contribution) { asks } else { bids }
+}
+
+priv fn custom_ratio(sim: Sim, m: SpotMarket, price: i64, ratio: u64) -> Sim fails { Refusal } {
+    if ratio == 0 { return sim }
+    let out: Sim = sim
+    if out.weighted.neg {
+        let weight: u64 = liability_weight(m, abs(out.token_amount), .Initial)?
+        let floor: u64 = to_u32(add(u(ratio), u(SPOT_PRECISION))?)?
+        out.weighted = idiv(imul(out.token_value, u(if weight > floor { weight } else { floor }))?, u(SPOT_PRECISION))?
+    } else if gt(out.weighted, W0) {
+        let weight: u64 = asset_weight(m, abs(out.token_amount), price, .Initial)?
+        let cap: u64 = if ratio < SPOT_PRECISION { SPOT_PRECISION - ratio } else { 0u64 }
+        out.weighted = idiv(imul(out.token_value, u(if weight < cap { weight } else { cap }))?, u(SPOT_PRECISION))?
+    }
+    out.contribution = iadd(out.weighted, out.orders_value)?
+    out
+}
+
+// ---------------------------------------------------------------- the running total
+
+/// What is being asked: which requirement, whether the five-minute price guards the valuation, the
+/// liquidation buffer, and the user's own stricter margin ratio.
+@derive(Copy)
+pub struct Ask {
+    pub kind: MarginType
+    pub strict: bool
+    pub buffer: u64
+    pub user_max_margin_ratio: u64
+}
+
+pub fn ask(kind: MarginType) -> Ask { Ask { kind: kind, strict: false, buffer: 0u64, user_max_margin_ratio: 0u64 } }
+
+/// Upstream's MarginCalculation. Money is in quote units (10^-6).
+@derive(Copy)
+pub struct Account {
+    pub ask: Ask
+    pub total_collateral: W
+    pub collateral_buffer: W
+    pub requirement: W
+    pub requirement_plus_buffer: W
+    pub perp_liability: W
+    pub spot_liabilities: u64
+    pub perp_liabilities: u64
+    pub deposit_oracles_valid: bool
+    pub liability_oracles_valid: bool
+}
+
+pub fn open_account(q: Ask) -> Account {
+    Account {
+        ask: q, total_collateral: W0, collateral_buffer: W0, requirement: W0, requirement_plus_buffer: W0,
+        perp_liability: W0, spot_liabilities: 0u64, perp_liabilities: 0u64,
+        deposit_oracles_valid: true, liability_oracles_valid: true,
+    }
+}
+
+priv fn add_collateral(mut a: Account, value: W) fails { Refusal } {
+    a.total_collateral = iadd(a.total_collateral, value)?
+    if a.ask.buffer > 0 && value.neg {
+        a.collateral_buffer = iadd(a.collateral_buffer, idiv(imul(value, u(a.ask.buffer))?, u(10000))?)?
+    }
+}
+
+priv fn add_requirement(mut a: Account, requirement: W, liability: W) fails { Refusal } {
+    a.requirement = un(add(a.requirement, requirement)?)?
+    if a.ask.buffer > 0 {
+        let extra: W = div(un(mul(liability, u(a.ask.buffer))?)?, u(10000))?
+        a.requirement_plus_buffer = un(add(a.requirement_plus_buffer, un(add(requirement, extra)?)?)?)?
+    }
+}
+
+priv fn add_liability(count: u64) -> u64 fails { Refusal } {
+    if count >= 255 { fail .Math }
+    count + 1
+}
+
+/// One collateral or borrow position.
+pub fn add_spot(mut a: Account, m: SpotMarket, p: SpotPosition, g: Guard) fails { Refusal } {
+    if p.open_orders > MAX_OPEN_ORDERS || p.open_bids < 0 || p.open_asks > 0 { fail .Invalid }
+    if p.is_available() { return }
+    let found: Validity = validity(m.oracle, g, spot_conf_multiplier(m.tier), 0i64, 0i64)?
+    let valid: bool = usable(found, .Margin)
+    let s: Strict = strict_price(m.oracle, a.ask.strict)?
+    let amount: W = signed_token_amount(p, m)?
+    if m.index == 0 {
+        if is_zero(amount) && p.scaled_balance != 0 { fail .Invalid }
+        let value: W = strict_value(amount, m.decimals, s)?
+        if p.borrow {
+            let owed: W = abs(value)
+            if is_zero(owed) { fail .Invalid }
+            add_requirement(mut a, owed, owed)?
+            a.spot_liabilities = add_liability(a.spot_liabilities)?
+            a.liability_oracles_valid = a.liability_oracles_valid && valid
+        } else {
+            add_collateral(mut a, value)?
+            a.deposit_oracles_valid = a.deposit_oracles_valid && valid
+        }
+        return
+    }
+    let custom: u64 = if a.ask.kind == .Initial { a.ask.user_max_margin_ratio } else { 0u64 }
+    let sim: Sim = custom_ratio(worst_fill(p, m, amount, s, a.ask.kind)?, m, s.current, custom)?
+    if is_zero(sim.token_amount) && p.scaled_balance != 0 { fail .Invalid }
+    add_requirement(mut a, u(p.open_orders * OPEN_ORDER_MARGIN), W0)?
+    if gt(sim.token_value, W0) {
+        add_collateral(mut a, sim.weighted)?
+        a.deposit_oracles_valid = a.deposit_oracles_valid && valid
+    } else if sim.token_value.neg {
+        if lt(abs(sim.weighted), abs(sim.token_value)) || is_zero(sim.weighted) { fail .Invalid }
+        add_requirement(mut a, abs(sim.weighted), abs(sim.token_value))?
+        a.spot_liabilities = add_liability(a.spot_liabilities)?
+        a.liability_oracles_valid = a.liability_oracles_valid && valid
+    } else if p.has_open_order() {
+        a.spot_liabilities = add_liability(a.spot_liabilities)?
+        a.liability_oracles_valid = a.liability_oracles_valid && valid
+    }
+    if gt(sim.orders_value, W0) {
+        add_collateral(mut a, sim.orders_value)?
+    } else if sim.orders_value.neg {
+        add_requirement(mut a, abs(sim.orders_value), abs(sim.orders_value))?
+    }
+}
+
+// ---------------------------------------------------------------- perpetuals
+
+/// Base amount (10^-9) times price (10^-6), in quote units.
+pub fn base_value(base: W, price: i64) -> W fails { Refusal } {
+    if is_zero(base) { return W0 }
+    let p: W = if price > 0 { i(price) } else { W0 }
+    div(un(mul(abs(base), p)?)?, u(BASE_TO_QUOTE))?
+}
+
+@derive(Copy)
+pub struct WorstCase {
+    pub base: W
+    pub value: W
+}
+
+/// The position if all its open bids filled, or all its open asks: whichever is worth more.
+pub fn worst_case(p: PerpPosition, price: i64) -> WorstCase fails { Refusal } {
+    let bids: W = i64w(add(i(p.base), i(p.open_bids))?)?
+    let asks: W = i64w(add(i(p.base), i(p.open_asks))?)?
+    let bid_value: W = base_value(bids, price)?
+    let ask_value: W = base_value(asks, price)?
+    if ge(ask_value, bid_value) { WorstCase { base: asks, value: ask_value } } else { WorstCase { base: bids, value: bid_value } }
+}
+
+/// The margin ratio (10^-4) for a position of `size` base units.
+pub fn margin_ratio(m: PerpMarket, size: W, kind: MarginType) -> u64 fails { Refusal } {
+    if m.settlement { return 0u64 }
+    let ratio: u64 = match kind {
+        .Initial => m.margin_ratio_initial,
+        .Fill => to_u32(add(u(m.margin_ratio_initial), u(m.margin_ratio_maintenance))?)? / 2,
+        .Maintenance => m.margin_ratio_maintenance,
+    }
+    let sized: u64 = size_premium_weight(size, m.imf_factor, ratio, 10000u64, true)?
+    if sized > ratio { sized } else { ratio }
+}
+
+/// How much of an open profit counts as collateral. A loss always counts in full.
+pub fn unrealized_weight(m: PerpMarket, pnl: W, kind: MarginType) -> u64 fails { Refusal } {
+    let weight: u64 = if kind == .Maintenance { m.unrealized_maintenance_weight } else { m.unrealized_initial_weight }
+    if weight > 0 && kind != .Maintenance && m.unrealized_max_imbalance > 0 {
+        let net: W = i(m.net_user_pnl)
+        if gt(net, u(m.unrealized_max_imbalance)) {
+            weight = to_u32(div(un(mul(u(weight), u(m.unrealized_max_imbalance))?)?, abs(net))?)?
+        }
+    }
+    if !gt(pnl, W0) { return SPOT_PRECISION }
+    if kind == .Maintenance { return m.unrealized_maintenance_weight }
+    if weight == 0 { return 0u64 }
+    size_discount_weight(un(mul(abs(pnl), u(1000))?)?, m.unrealized_imf_factor, weight)?
+}
+
+/// Funding a position has not yet paid or received, in quote units. Positive is received.
+pub fn funding_payment(cumulative: W, p: PerpPosition) -> W fails { Refusal } {
+    let delta: W = isub(cumulative, i(p.last_funding))?
+    if is_zero(delta) { return W0 }
+    // |delta| * |base| / 10^6 / 10^3, then / 10^3 to quote units.
+    let magnitude: W = si(muldiv_mag(abs(delta), abs(i(p.base)), u(1000000000))?)?
+    // Longs pay when the cumulative rate rose.
+    let paid: bool = (p.base > 0) != delta.neg
+    let signed: W = if paid { neg(magnitude) } else { magnitude }
+    i64w(idiv(signed, u(1000))?)?
+}
+
+/// Open profit of a position at a price, without funding.
+pub fn position_pnl(p: PerpPosition, price: i64) -> W fails { Refusal } {
+    if p.base == 0 { return i(p.quote) }
+    let at: W = if price > 0 { i(price) } else { W0 }
+    let value: W = idiv(imul(i(p.base), at)?, u(BASE_TO_QUOTE))?
+    iadd(value, i(p.quote))?
+}
+
+/// One perpetual position: requirement, weighted open profit and liability value.
+@derive(Copy)
+pub struct PerpValue {
+    pub requirement: W
+    pub weighted_pnl: W
+    pub liability: W
+}
+
+pub fn perp_value(m: PerpMarket, p: PerpPosition, quote: Strict, kind: MarginType, custom: u64) -> PerpValue fails { Refusal } {
+    let valuation: i64 = if m.settlement { m.expiry_price } else { m.oracle.price }
+    let funding: W = funding_payment(i(if p.base > 0 { m.cumulative_funding_long } else { m.cumulative_funding_short }), p)?
+    let pnl: W = iadd(position_pnl(p, valuation)?, funding)?
+    let worst: WorstCase = worst_case(p, m.oracle.price)?
+    if quote.max() < 0 { fail .Math }
+    let liability: W = div(un(mul(worst.value, i(quote.max()))?)?, u(PRICE_ONE))?
+    let requirement: W = if m.settlement {
+        W0
+    } else {
+        let base: u64 = margin_ratio(m, abs(worst.base), kind)?
+        let ratio: u64 = if custom > base { custom } else { base }
+        div(un(mul(liability, u(ratio))?)?, u(10000))?
+    }
+    requirement = un(add(requirement, u(p.open_orders * OPEN_ORDER_MARGIN))?)?
+    let weight: u64 = unrealized_weight(m, pnl, kind)?
+    let price: i64 = if gt(pnl, W0) { quote.min() } else if pnl.neg { quote.max() } else { quote.current }
+    let weighted: W = pnl
+    if weight != SPOT_PRECISION { weighted = idiv(imul(weighted, u(weight))?, u(SPOT_PRECISION))? }
+    if price != 1000000i64 { weighted = idiv(imul(weighted, i(price))?, u(PRICE_ONE))? }
+    if kind == .Initial { weighted = min(weighted, u(MAX_UPNL_INITIAL)) }
+    PerpValue { requirement: requirement, weighted_pnl: weighted, liability: liability }
+}
+
+/// One perpetual position, settled in `quote_market`'s asset.
+pub fn add_perp(mut a: Account, m: PerpMarket, quote_market: SpotMarket, p: PerpPosition, g: Guard) fails { Refusal } {
+    if p.is_available() { return }
+    let quote_found: Validity = validity(quote_market.oracle, g, spot_conf_multiplier(quote_market.tier), 0i64, 0i64)?
+    let quote: Strict = Strict { current: quote_market.oracle.price, twap: quote_market.oracle.twap5, strict: a.ask.strict }
+    let found: Validity = validity(m.oracle, g, perp_conf_multiplier(m.tier), m.delay_override, m.low_risk_delay_override)?
+    let custom: u64 = if a.ask.kind == .Initial {
+        if a.ask.user_max_margin_ratio > p.max_margin_ratio { a.ask.user_max_margin_ratio } else { p.max_margin_ratio }
+    } else {
+        0u64
+    }
+    let v: PerpValue = perp_value(m, p, quote, a.ask.kind, custom)?
+    add_requirement(mut a, v.requirement, v.liability)?
+    add_collateral(mut a, v.weighted_pnl)?
+    a.perp_liability = un(add(a.perp_liability, v.liability)?)?
+    let liable: bool = p.base != 0 || p.quote < 0 || p.has_open_order()
+    if liable { a.perp_liabilities = add_liability(a.perp_liabilities)? }
+    if liable || a.ask.kind != .Initial {
+        a.liability_oracles_valid = a.liability_oracles_valid && usable(quote_found, .Margin) && usable(found, .Margin)
+    }
+}
+
+/// Call when every position is in: the check upstream makes on the total.
+pub fn close_account(a: Account) fails { Refusal } {
+    if a.spot_liabilities > 0 && is_zero(a.requirement) { fail .Invalid }
+}
+
+pub fn Account.meets_requirement(a: Account) -> bool { ge(a.total_collateral, a.requirement) }
+
+pub fn Account.free_collateral(a: Account) -> W fails { Refusal } {
+    let free: W = isub(a.total_collateral, si(a.requirement)?)?
+    if free.neg { W0 } else { free }
+}
+
+/// How far collateral is below the requirement plus the liquidation buffer. Needs a buffer.
+pub fn Account.shortage(a: Account) -> W fails { Refusal } {
+    if a.ask.buffer == 0 { fail .Invalid }
+    let gap: W = isub(si(a.requirement_plus_buffer)?, a.buffered_collateral())?
+    if gap.neg { W0 } else { gap }
+}
+
+/// Collateral less the buffer on the losses in it; saturating, as upstream does.
+pub fn Account.buffered_collateral(a: Account) -> W {
+    try {
+        iadd(a.total_collateral, a.collateral_buffer)?
+    } catch {
+        _ => { if a.total_collateral.neg { W { neg: true, hi: 0x8000_0000_0000_0000u64, lo: 0u64 } } else { W { neg: false, hi: 0x7fff_ffff_ffff_ffffu64, lo: 0xffff_ffff_ffff_ffffu64 } } }
+    }
+}

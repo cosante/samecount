@@ -1,0 +1,224 @@
+namespace clmm_stylus
+
+// The same pool as an Arbitrum Stylus contract: clmm/core decides, this file reads the calldata,
+// keeps the words in storage (four to a slot) and moves ERC-20 tokens.
+//
+// The calldata is not the EVM ABI: one tag byte, then little-endian fields, as in the Solana
+// program. 0 create: spacing, fee, protocol, fund (u64 each), fee_on u8, price u128, token 0,
+// token 1 (20 bytes each). 1 to 4: see sbf/program.blood (a slot's owner is the caller).
+
+/// Two host functions chain/stylus does not declare: this contract's own address, and the size of
+/// the code at an address.
+extern service Itself {
+    fn address(@ptr mut dest: [u8]) = "vm_hooks__contract_address";
+    fn code_size(@ptr address: [u8]) -> u32 = "vm_hooks__account_code_size";
+}
+
+const TOKEN_0_SLOT: u64 = 1000u64
+const TOKEN_1_SLOT: u64 = 1001u64
+const LOCK_SLOT: u64 = 1002u64
+const MAX_DATA: u64 = 90u64
+
+/// A refusal of the contract itself; the pool's own numbers are clmm.Fault.code.
+const BAD_CALL: u64 = 300u64
+const TOKEN_FAILED: u64 = 301u64
+const REENTERED: u64 = 302u64
+const BAD_TOKEN: u64 = 303u64
+
+priv fn key_of(n: u64, mut key: [u8]) {
+    for i in 0..8u64 { key[31 - i] = (n >> (i * 8)).to_u8() }
+}
+
+priv fn le(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v |= data[at + i].to_u64() << (i * 8) }
+    v
+}
+
+priv fn put_le(mut data: [u8], at: u64, v: u64) {
+    for i in 0..8u64 { data[at + i] = (v >> (i * 8)).to_u8() }
+}
+
+/// The pool's words in storage, four to a slot.
+layer InStorage: clmm.Store needs { stylus.Reads, stylus.Writes } {
+    fn get(i: u64) -> u64 {
+        let key: [u8; 32] = [0u8; 32]
+        let word: [u8; 32] = [0u8; 32]
+        key_of(i / 4, mut key)
+        stylus.Reads.load(key, mut word)
+        le(word, (i % 4) * 8)
+    }
+    fn set(i: u64, value: u64) {
+        let key: [u8; 32] = [0u8; 32]
+        let word: [u8; 32] = [0u8; 32]
+        key_of(i / 4, mut key)
+        stylus.Reads.load(key, mut word)
+        put_le(mut word, (i % 4) * 8, value)
+        stylus.Writes.store(key, word)
+    }
+}
+
+priv fn save(slot: u64, word: [u8]) needs { stylus.Writes } {
+    let key: [u8; 32] = [0u8; 32]
+    key_of(slot, mut key)
+    stylus.Writes.store(key, word)
+}
+
+priv fn load(slot: u64, mut word: [u8]) needs { stylus.Reads } {
+    let key: [u8; 32] = [0u8; 32]
+    key_of(slot, mut key)
+    stylus.Reads.load(key, mut word)
+}
+
+/// `token.transfer(to, amount)` or, with a `from`, `token.transferFrom(from, to, amount)`.
+priv fn move_token(token_slot: u64, from: [u8], to: [u8], amount: u64, pulling: bool) -> bool needs { stylus.Reads, stylus.Calls } {
+    let token_word: [u8; 32] = [0u8; 32]
+    load(token_slot, mut token_word)
+    let data: [u8; 100] = [0u8; 100]
+    // The selectors of transferFrom(address,address,uint256) and transfer(address,uint256).
+    let selector: [u8; 4] = if pulling { [0x23u8, 0xb8u8, 0x72u8, 0xddu8] } else { [0xa9u8, 0x05u8, 0x9cu8, 0xbbu8] }
+    for i in 0..4u64 { data[i] = selector[i] }
+    let at: u64 = 4
+    if pulling {
+        for i in 0..20u64 { data[at + 12 + i] = from[i] }
+        at += 32
+    }
+    for i in 0..20u64 { data[at + 12 + i] = to[i] }
+    at += 32
+    for i in 0..8u64 { data[at + 24 + i] = (amount >> (56 - i * 8)).to_u8() }
+    at += 32
+    let none: [u8; 32] = [0u8; 32]
+    let answer: [u8; 32] = [0u8; 32]
+    let length: u64 = 0
+    try {
+        length = stylus.Calls.call(token_word[0..20], data[0..at], none, mut answer)?
+    } catch {
+        _ => return false,
+    }
+    // A token may answer nothing; one that answers must answer true.
+    length == 0 || (length >= 32 && answer[31] == 1u8)
+}
+
+priv fn operate(r: clmm.Request, owner: [u64; 4], mut moves: clmm.Moves) -> u64 needs { stylus.Reads, stylus.Writes } {
+    provide { InStorage } {
+        try { moves = clmm.operate(r, owner)?; 0u64 } catch { refusal => refusal.code() }
+    }
+}
+
+/// Two different contracts: a call to an address without code succeeds and moves nothing, so a pool
+/// on such a "token" would credit deposits that never arrived.
+priv fn real_tokens(data: [u8]) -> bool needs { Itself } {
+    let token_0: [u8; 20] = [0u8; 20]
+    let token_1: [u8; 20] = [0u8; 20]
+    let same: bool = true
+    for i in 0..20u64 {
+        token_0[i] = data[50 + i]
+        token_1[i] = data[70 + i]
+        if token_0[i] != token_1[i] { same = false }
+    }
+    !same && Itself.code_size(token_0) != 0u32 && Itself.code_size(token_1) != 0u32
+}
+
+priv fn create(data: [u8]) -> u64 needs { stylus.Reads, stylus.Writes, Itself } {
+    if !real_tokens(data) { return BAD_TOKEN }
+    let config = clmm.Config { spacing: le(data, 1), fee_rate: le(data, 9), protocol_rate: le(data, 17), fund_rate: le(data, 25), fee_on: data[33].to_u64() }
+    let price: num.U256 = num.U256 { w: [le(data, 34), le(data, 42), 0u64, 0u64] }
+    let code: u64 = 0
+    provide { InStorage } {
+        try { clmm.create(config, price)? } catch { refusal => { code = refusal.code() } }
+    }
+    if code != 0 { return code }
+    let token_0: [u8; 32] = [0u8; 32]
+    let token_1: [u8; 32] = [0u8; 32]
+    for i in 0..20u64 {
+        token_0[i] = data[50 + i]
+        token_1[i] = data[70 + i]
+    }
+    save(TOKEN_0_SLOT, token_0)
+    save(TOKEN_1_SLOT, token_1)
+    0u64
+}
+
+priv fn request(data: [u8], len: u64, mut r: clmm.Request) -> bool {
+    r.tag = data[0]
+    if r.tag == 4 && len == 34 {
+        r.flags = data[1]
+        r.amount = le(data, 2)
+        r.size = num.U256 { w: [le(data, 10), le(data, 18), 0u64, 0u64] }
+        r.bound_0 = le(data, 26)
+        return true
+    }
+    r.slot = data[1].to_u64()
+    if r.tag == 1 && len == 50 {
+        r.lower = le(data, 2)
+        r.upper = le(data, 10)
+        r.size = num.U256 { w: [le(data, 18), le(data, 26), 0u64, 0u64] }
+        r.bound_0 = le(data, 34)
+        r.bound_1 = le(data, 42)
+        return true
+    }
+    r.size = num.U256 { w: [le(data, 2), le(data, 10), 0u64, 0u64] }
+    r.bound_0 = le(data, 18)
+    r.bound_1 = le(data, 26)
+    (r.tag == 2 || r.tag == 3) && len == 34
+}
+
+/// 0, or why the call is refused.
+pub fn run(len: u64) -> u64 needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Calls, Itself } {
+    if len < 2 || len > MAX_DATA { return BAD_CALL }
+    let data: [u8; 90] = [0u8; 90]
+    stylus.Env.args(mut data[0..len])
+    let paid: [u8; 32] = [0u8; 32]
+    stylus.Env.value(mut paid)
+    for i in 0..32u64 { if paid[i] != 0 { return BAD_CALL } }
+
+    let lock: [u8; 32] = [0u8; 32]
+    load(LOCK_SLOT, mut lock)
+    if lock[0] != 0 { return REENTERED }
+    if data[0] == 0 {
+        return if len == MAX_DATA { create(data) } else { BAD_CALL }
+    }
+    let r: clmm.Request = clmm.Request { tag: 0u8, slot: 0u64, flags: 0u8, amount: 0u64, lower: 0u64, upper: 0u64, size: num.ZERO, bound_0: 0u64, bound_1: 0u64 }
+    if !request(data, len, mut r) { return BAD_CALL }
+
+    let caller: [u8; 20] = [0u8; 20]
+    stylus.Env.caller(mut caller)
+    let owner: [u64; 4] = [0u64; 4]
+    for i in 0..20u64 { owner[i / 8] |= caller[i].to_u64() << ((i % 8) * 8) }
+
+    let m: clmm.Moves = clmm.Moves { in_0: 0u64, in_1: 0u64, out_0: 0u64, out_1: 0u64 }
+    let code: u64 = operate(r, owner, mut m)
+    if code != 0 { return code }
+
+    // The pool's words are written before any token is touched, and no call may come back in.
+    let self_address: [u8; 20] = [0u8; 20]
+    Itself.address(mut self_address)
+    lock[0] = 1u8
+    save(LOCK_SLOT, lock)
+    if m.in_0 != 0 && !move_token(TOKEN_0_SLOT, caller, self_address, m.in_0, true) { return TOKEN_FAILED }
+    if m.in_1 != 0 && !move_token(TOKEN_1_SLOT, caller, self_address, m.in_1, true) { return TOKEN_FAILED }
+    if m.out_0 != 0 && !move_token(TOKEN_0_SLOT, caller, caller, m.out_0, false) { return TOKEN_FAILED }
+    if m.out_1 != 0 && !move_token(TOKEN_1_SLOT, caller, caller, m.out_1, false) { return TOKEN_FAILED }
+    lock[0] = 0u8
+    save(LOCK_SLOT, lock)
+    0u64
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { stylus.Base, Itself } {
+        provide { stylus.Reads.Live, stylus.Writes.Live, stylus.Env.Live, stylus.Calls.Live, stylus.Out.Live } {
+            let code: u64 = run(len.to_u64())
+            if code == 0 {
+                stylus.Writes.flush()
+                0u32
+            } else {
+                // Returning 1 reverts the transaction; the answer says why.
+                let out: [u8; 32] = [0u8; 32]
+                for i in 0..8u64 { out[31 - i] = (code >> (i * 8)).to_u8() }
+                stylus.Out.result(out)
+                1u32
+            }
+        }
+    }
+}

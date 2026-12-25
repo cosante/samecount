@@ -1,0 +1,7 @@
+Package {
+    name: "perp"
+    entry: "perp.main"
+    deps: [
+        Dep { name: "num", source: .Path { path: "../../num" } }
+    ]
+}

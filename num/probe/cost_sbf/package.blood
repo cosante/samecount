@@ -1,0 +1,11 @@
+Package {
+    name: "cost_sbf"
+    entry: "cost_sbf.main"
+    ffi: Ffi { symbols: ["sol_*", "entrypoint"] }
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../.." }
+        }
+    ]
+}

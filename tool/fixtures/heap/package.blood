@@ -1,0 +1,5 @@
+Package {
+    name: "heap"
+    entry: "heap.main"
+    ffi: Ffi { symbols: ["sol_*", "entrypoint"] }
+}

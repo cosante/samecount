@@ -1,0 +1,190 @@
+namespace maker
+
+// The concentrated-liquidity venue IS clmm/: the pool the chain programs run, its swap loop, its
+// tick maths, its fee accounting and its rounding, on the same array of words. Only the storage
+// under it differs (memory here, an account or a storage slot there). Nothing is re-implemented.
+
+/// The pool's words in memory. Atomics only because a layer's state is read-only otherwise.
+pub layer Words(move cells: Vec<Atomic<u64>>): clmm.Store {
+    fn get(i: u64) -> u64 { word(cells, i) }
+    fn set(i: u64, value: u64) { set_word(cells, i, value) }
+}
+
+priv fn word(cells: [Atomic<u64>], i: u64) -> u64 { cells[i].load(.Relaxed) }
+priv fn set_word(cells: [Atomic<u64>], i: u64, value: u64) { cells[i].store(value, .Relaxed) }
+
+pub fn blank_words() -> Vec<Atomic<u64>> {
+    let cells: Vec<Atomic<u64>> = Vec.with_capacity<Atomic<u64>>(clmm.POOL_WORDS)
+    for i in 0..clmm.POOL_WORDS { cells.push(Atomic.new(0u64)) }
+    cells
+}
+
+const OTHERS_SLOT: u64 = 0
+const BID_SLOT: u64 = 1
+const ASK_SLOT: u64 = 2
+priv const ENDLESS: u64 = 1u64 << 50
+
+priv fn tick_of(price: u64) -> i64 fails { clmm.Fault } {
+    clmm.tick_at_sqrt_price(num.from_u64(sqrt_q64(price)))?
+}
+
+priv fn sqrt_at(tick: i64) -> u64 fails { clmm.Fault } { clmm.sqrt_price_at_tick(tick)?.w[0] }
+
+priv fn pool_price() -> u64 needs { clmm.Store } { clmm.Store.get(clmm.P_PRICE) }
+
+priv fn liquidity_of(slot: u64) -> num.U256 needs { clmm.Store } fails { clmm.Fault } {
+    let at: u64 = clmm.position_at(slot)?
+    clmm.get_u128(at + clmm.Q_LIQUIDITY)
+}
+
+/// The lamports and micro-USDC a slot's liquidity is worth at the pool price, rounded down.
+priv fn principal(slot: u64) -> clmm.Amounts needs { clmm.Store } fails { clmm.Fault } {
+    let l: num.U256 = liquidity_of(slot)?
+    if num.is_zero(l) { return clmm.Amounts { amount_0: 0u64, amount_1: 0u64 } }
+    let at: u64 = clmm.POSITIONS_AT + slot * clmm.POSITION_WORDS
+    let lo: i64 = clmm.unpack_tick(clmm.Store.get(at + clmm.Q_LOWER))
+    let hi: i64 = clmm.unpack_tick(clmm.Store.get(at + clmm.Q_UPPER))
+    let tick: i64 = clmm.unpack_tick(clmm.Store.get(clmm.P_TICK))
+    clmm.delta_amounts(tick, clmm.get_u128(clmm.P_PRICE), lo, hi, l, true)?
+}
+
+/// Pays a position's fees into the wallet (`all` false), or its fees and its liquidity (`all` true).
+priv fn withdraw(mut b: Books, slot: u64, all: bool, fair: u64) needs { clmm.Store } fails { clmm.Fault } {
+    let l: num.U256 = liquidity_of(slot)?
+    if num.is_zero(l) { return }
+    let out: clmm.Payout = clmm.decrease(slot, if all { l } else { num.ZERO }, 0u64, 0u64)?
+    b.sol += out.principal.amount_0 + out.fees.amount_0
+    b.usdc += out.principal.amount_1 + out.fees.amount_1
+    b.fees += scale(out.fees.amount_0, fair, E9) + out.fees.amount_1
+}
+
+/// Everything of ours, in the wallet and in the pool.
+pub fn clmm_holdings(b: Books) -> Balance needs { clmm.Store } fails { clmm.Fault } {
+    let bid: clmm.Amounts = principal(BID_SLOT)?
+    let ask: clmm.Amounts = principal(ASK_SLOT)?
+    Balance { sol: b.sol + bid.amount_0 + ask.amount_0, usdc: b.usdc + bid.amount_1 + ask.amount_1 }
+}
+
+priv fn open_range(mut b: Books, slot: u64, lo: i64, hi: i64, sol: u64, usdc: u64) needs { clmm.Store } fails { clmm.Fault } {
+    if hi <= lo || (sol == 0 && usdc == 0) { return }
+    let l: num.U256 = clmm.liquidity_from_amounts(clmm.get_u128(clmm.P_PRICE),
+        clmm.sqrt_price_at_tick(lo)?, clmm.sqrt_price_at_tick(hi)?, sol, usdc)?
+    if num.is_zero(l) { return }
+    // the pool rounds what we owe up; a wallet one unit short means no range this time
+    try {
+        let paid: clmm.Amounts = clmm.delta_amounts(clmm.unpack_tick(clmm.Store.get(clmm.P_TICK)),
+            clmm.get_u128(clmm.P_PRICE), lo, hi, l, false)?
+        if paid.amount_0 <= b.sol && paid.amount_1 <= b.usdc && (paid.amount_0 > 0 || paid.amount_1 > 0) {
+            let done: clmm.Amounts = clmm.open(slot, [slot, 0u64, 0u64, 0u64], lo, hi, l, b.sol, b.usdc)?
+            b.sol -= done.amount_0
+            b.usdc -= done.amount_1
+        }
+    } catch { f => fail f }
+}
+
+/// Takes our ranges back and puts the new ones in. A range never crosses the pool price (post only):
+/// one that would is moved to start at it.
+pub fn clmm_place(mut b: Books, q: Quote, fair: u64) needs { clmm.Store } fails { clmm.Fault } {
+    withdraw(mut b, BID_SLOT, true, fair)?
+    withdraw(mut b, ASK_SLOT, true, fair)?
+    let price: num.U256 = clmm.get_u128(clmm.P_PRICE)
+    let tick: i64 = clmm.unpack_tick(clmm.Store.get(clmm.P_TICK))
+    if q.bid_usdc > 0 {
+        let lo: i64 = tick_of(q.bid_lo)?
+        let width: i64 = tick_of(q.bid_hi)? - lo
+        let width: i64 = if width < 1 { 1i64 } else { width }
+        // a range whose upper tick is at or below the current tick holds only USDC
+        let hi: i64 = if lo + width > tick { tick } else { lo + width }
+        open_range(mut b, BID_SLOT, hi - width, hi, 0u64, lower(q.bid_usdc, b.usdc))?
+    }
+    if q.ask_sol > 0 {
+        let lo: i64 = tick_of(q.ask_lo)?
+        let width: i64 = tick_of(q.ask_hi)? - lo
+        let width: i64 = if width < 1 { 1i64 } else { width }
+        // and one whose lower tick is above the current price holds only SOL
+        let least: i64 = if num.from_u64(sqrt_at(tick)?) == price { tick } else { tick + 1 }
+        let from: i64 = if lo < least { least } else { lo }
+        open_range(mut b, ASK_SLOT, from, from + width, lower(q.ask_sol, b.sol), 0u64)?
+    }
+}
+
+/// Makes the pool at `price` with everyone else's liquidity over +-10 %.
+pub fn clmm_open(w: World, price: u64) needs { clmm.Store } fails { clmm.Fault } {
+    clmm.create(clmm.Config { spacing: 1u64, fee_rate: w.fee_ppm, protocol_rate: 0u64, fund_rate: 0u64, fee_on: 0u64 },
+                num.from_u64(sqrt_q64(price)))?
+    let lo: i64 = tick_of(price * 9 / 10)?
+    let hi: i64 = tick_of(price * 11 / 10)?
+    let half: u64 = w.others / 2
+    let l: num.U256 = clmm.liquidity_from_amounts(clmm.get_u128(clmm.P_PRICE), clmm.sqrt_price_at_tick(lo)?,
+        clmm.sqrt_price_at_tick(hi)?, scale(half, E9, price), half)?
+    let _ = clmm.open(OTHERS_SLOT, [0u64, 0u64, 0u64, 0u64], lo, hi, l, std.u64.MAX, std.u64.MAX)?
+}
+
+/// One swap through the pool program, never past the sqrt price `limit`; fills our books.
+priv fn hit(mut b: Books, amount: u64, limit: u64, sol_in: bool, fixed_input: bool, fair: u64, arb: bool)
+    needs { clmm.Store } fails { clmm.Fault } {
+    let at: u64 = pool_price()
+    if amount == 0 || (sol_in && limit >= at) || (!sol_in && limit <= at) { return }
+    let bid: clmm.Amounts = principal(BID_SLOT)?
+    let ask: clmm.Amounts = principal(ASK_SLOT)?
+    let _ = clmm.swap(amount, num.from_u64(limit), sol_in, fixed_input)?
+    let bid_after: clmm.Amounts = principal(BID_SLOT)?
+    let ask_after: clmm.Amounts = principal(ASK_SLOT)?
+    let before: u64 = bid.amount_1 + ask.amount_1
+    let after: u64 = bid_after.amount_1 + ask_after.amount_1
+    let traded: u64 = if after > before { after - before } else { before - after }
+    if arb { b.traded_arb += traded } else { b.traded_other += traded }
+    withdraw(mut b, BID_SLOT, false, fair)?
+    withdraw(mut b, ASK_SLOT, false, fair)?
+}
+
+/// One second of trading against the pool.
+pub fn clmm_trade(mut b: Books, w: World, tick: Tick, fair: u64) needs { clmm.Store } fails { clmm.Fault } {
+    // everyone else's range ends at +-10 %: keep every target well inside it
+    let lo_end: u64 = clmm.Store.get(clmm.TICKS_AT + clmm.T_INDEX)
+    let count: u64 = clmm.Store.get(clmm.P_TICKS)
+    let hi_end: u64 = clmm.Store.get(clmm.TICKS_AT + (count - 1) * clmm.TICK_WORDS + clmm.T_INDEX)
+    let floor: u64 = sqrt_at(clmm.unpack_tick(lo_end))? + 1
+    let ceiling: u64 = sqrt_at(clmm.unpack_tick(hi_end))? - 1
+    let low: u64 = higher(sqrt_q64(fair * 1_000_000 / (1_000_000 + w.fee_ppm)), floor)
+    let high: u64 = lower(sqrt_q64(fair * 1_000_000 / (1_000_000 - w.fee_ppm)), ceiling)
+    let now: u64 = pool_price()
+    if now < low { hit(mut b, ENDLESS, low, false, true, fair, true)? }
+    if now > high { hit(mut b, ENDLESS, high, true, true, fair, true)? }
+
+    let buys: u64 = (tick.buy[0] + tick.buy[1] + tick.buy[2]) * w.share_ppm    // milli-SOL * ppm = lamports
+    let sells: u64 = (tick.sell[0] + tick.sell[1] + tick.sell[2]) * w.share_ppm
+    let reach: u64 = w.fee_ppm + w.tolerance
+    let above: u64 = lower(sqrt_q64(fair * (1_000_000 + reach) / 1_000_000), ceiling)
+    let below: u64 = higher(sqrt_q64(fair * (1_000_000 - reach) / 1_000_000), floor)
+    // the larger side second, so the price ends on the side the outside venues leaned to
+    if buys > sells {
+        hit(mut b, sells, below, true, true, fair, false)?
+        hit(mut b, buys, above, false, false, fair, false)?
+    } else {
+        hit(mut b, buys, above, false, false, fair, false)?
+        hit(mut b, sells, below, true, true, fair, false)?
+    }
+}
+
+/// What a transaction would carry for a quote: the ticks of both ranges and the liquidity each size
+/// buys at the pool price. Only for the timing of "price to quote"; `clmm_place` does the same work.
+pub fn clmm_ranges(q: Quote, price: u64) -> u64 fails { clmm.Fault } {
+    let at: num.U256 = num.from_u64(sqrt_q64(price))
+    let sum: u64 = 0
+    if q.bid_usdc > 0 {
+        let lo: i64 = tick_of(q.bid_lo)?
+        let hi: i64 = tick_of(q.bid_hi)?
+        if hi > lo {
+            sum ^= clmm.liquidity_from_amounts(at, clmm.sqrt_price_at_tick(lo)?, clmm.sqrt_price_at_tick(hi)?, 0u64, q.bid_usdc)?.w[0]
+        }
+    }
+    if q.ask_sol > 0 {
+        let lo: i64 = tick_of(q.ask_lo)?
+        let hi: i64 = tick_of(q.ask_hi)?
+        if hi > lo {
+            sum ^= clmm.liquidity_from_amounts(at, clmm.sqrt_price_at_tick(lo)?, clmm.sqrt_price_at_tick(hi)?, q.ask_sol, 0u64)?.w[0]
+        }
+    }
+    sum
+}

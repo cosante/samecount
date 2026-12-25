@@ -1,0 +1,206 @@
+namespace perp
+
+// Partial liquidation and the price at which it starts. The functions down to `bankruptcy_rate` are
+// ported from programs/drift/src/math/{liquidation,orders}.rs (velocity-exchange/protocol-v2,
+// Apache-2.0). `plan` puts them together in the order of controller/liquidation.rs, and
+// `liquidation_prices` is ours: upstream has no such function on chain.
+
+pub const NO_PRICE_COVERS: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// The base amount whose transfer closes the shortage, or NO_PRICE_COVERS.
+pub fn base_to_cover(shortage: W, ratio: u64, liquidator_fee: u64, if_fee: u64, price: i64, quote_price: i64) -> u64 fails { Refusal } {
+    let scaled: u64 = to_u32(u(to_u32(mul(u(ratio), u(100))?)?))?
+    if price == 0 || scaled <= liquidator_fee { return NO_PRICE_COVERS }
+    let top: W = un(mul(shortage, u(1000000000))?)?
+    let oracle: W = un(i(price))?
+    let value: W = div(un(mul(oracle, un(i(quote_price))?)?)?, u(1000000))?
+    let gross: W = div(un(mul(value, u(scaled - liquidator_fee))?)?, u(1000000))?
+    let fee: W = div(un(mul(oracle, u(if_fee))?)?, u(1000000))?
+    to_u64(div(top, un(sub(gross, fee)?)?)?)?
+}
+
+/// The insurance fund's cut, lowered so the cut itself cannot bankrupt the account.
+pub fn insurance_fee(shortage: W, base: u64, ratio: u64, liquidator_fee: u64, price: i64, quote_price: i64, max_fee: u64) -> u64 fails { Refusal } {
+    let scaled: u64 = to_u32(mul(u(ratio), u(100))?)?
+    if price == 0 || quote_price == 0 || scaled <= liquidator_fee || base == 0 { return 0u64 }
+    let value: W = div(un(mul(un(i(price))?, un(i(quote_price))?)?)?, u(1000000))?
+    let per_base: W = div(un(mul(div(un(mul(shortage, u(1000000000))?)?, u(base))?, u(1000000))?)?, value)?
+    let spent: u64 = if per_base.hi != 0 || per_base.lo > 0xffff_ffffu64 { 0xffff_ffffu64 } else { per_base.lo }
+    let after_fee: u64 = scaled - liquidator_fee
+    let left: u64 = if after_fee > spent { after_fee - spent } else { 0u64 }
+    let implied: u64 = to_u32(u(to_u32(mul(u(left), u(19))?)?))? / 20
+    if max_fee < implied { max_fee } else { implied }
+}
+
+/// How much of the shortage may be taken now, in 10^-4: it grows with the slots that have passed.
+pub fn max_share(shortage: W, slot: u64, last_slot: u64, initial_share: u64, duration: u64, freed: u64) -> W fails { Refusal } {
+    if lt(shortage, u(50000000)) { return u(10000) }
+    let elapsed: u64 = to_u64(sub(u(slot), u(last_slot))?)?
+    let scaled: W = un(mul(u(elapsed), u(10000))?)?
+    let by_time: W = if duration == 0 { u(10000) } else { div(scaled, u(duration))? }
+    let share: W = min(un(add(by_time, u(initial_share))?)?, u(10000))
+    let total: W = un(add(shortage, u(freed))?)?
+    let may_free: W = div(un(mul(total, share)?)?, u(10000))?
+    let still: W = if gt(may_free, u(freed)) { sub(may_free, u(freed))? } else { W0 }
+    div(un(mul(still, u(10000))?)?, shortage)?
+}
+
+/// The liquidator's fee grows after a grace period of 1500 slots.
+pub fn liquidation_fee(base_fee: u64, max_fee: u64, last_slot: u64, slot: u64) -> u64 fails { Refusal } {
+    let elapsed: u64 = to_u64(sub(u(slot), u(last_slot))?)?
+    if elapsed < 1500 { return base_fee }
+    let grown: u64 = if elapsed > 0xffff_ffffu64 { 0xffff_ffffu64 } else { elapsed }
+    let fee: u64 = if base_fee + grown > 0xffff_ffffu64 { 0xffff_ffffu64 } else { base_fee + grown }
+    if fee < max_fee { fee } else { max_fee }
+}
+
+pub fn max_liquidation_fee(m: PerpMarket) -> u64 fails { Refusal } {
+    let tripled: u64 = to_u32(mul(u(m.liquidator_fee), u(3))?)?
+    let by_margin: W = u(m.margin_ratio_maintenance * 100)
+    let cap: u64 = if by_margin.lo > 0xffff_ffffu64 { 0xffff_ffffu64 } else { by_margin.lo }
+    if tripled < cap { tripled } else { cap }
+}
+
+pub fn round_down_to_step(amount: u64, step: u64) -> u64 fails { Refusal } {
+    if step == 0 { fail .Math }
+    amount - amount % step
+}
+
+pub fn round_up_to_step(amount: u64, step: u64) -> u64 fails { Refusal } {
+    if step == 0 { fail .Math }
+    let rest: u64 = amount % step
+    if rest == 0 { amount } else { to_u64(add(u(amount), u(step))?)? - rest }
+}
+
+/// The funding rate change that spreads a bankrupt account's loss over every open position.
+pub fn bankruptcy_rate(loss: W, base_long: W, base_short: W) -> W fails { Refusal } {
+    let total: W = iadd(si(abs(base_long))?, si(abs(base_short))?)?
+    if is_zero(total) { fail .Invalid }
+    let scaled: W = imul(si(abs(loss))?, u(1000000000))?
+    imul(si(div_ceil(scaled, total)?)?, u(1000))?
+}
+
+/// The state of a liquidation that the chain keeps between slots.
+@derive(Copy)
+pub struct Clock {
+    pub slot: u64
+    pub last_active_slot: u64
+    pub initial_share: u64
+    pub duration: u64
+    pub margin_freed: u64
+    /// Set once a first slice was taken and until the buffer is restored (upstream's user status).
+    pub being_liquidated: bool
+}
+
+/// One partial liquidation of one position.
+@derive(Copy)
+pub struct Plan {
+    /// Base amount the liquidator takes over; 0 means nothing to do now.
+    pub base: u64
+    pub quote_value: u64
+    pub liquidator_fee: u64
+    pub insurance_fee: u64
+    /// The position afterwards.
+    pub position: PerpPosition
+}
+
+/// `account` must have been computed at Maintenance with the liquidation buffer. Funding is settled
+/// first. An account that meets maintenance gets an empty plan unless a liquidation is under way,
+/// which then runs until the buffer is restored (liquidate_perp's SufficientCollateral rule).
+/// `liquidator_max` is rounded down to the step, and one below a step is refused. No open orders are
+/// cancelled and no oracle guard is applied here: the caller does both.
+pub fn plan(account: Account, m: PerpMarket, quote_price: i64, position: PerpPosition, liquidator_max: u64, clock: Clock) -> Plan fails { Refusal } {
+    let p: PerpPosition = position
+    settle_funding(mut p, m)?
+    let nothing: Plan = Plan { base: 0u64, quote_value: 0u64, liquidator_fee: 0u64, insurance_fee: 0u64, position: p }
+    let shortage: W = account.shortage()?
+    if is_zero(shortage) || p.base == 0 { return nothing }
+    if !clock.being_liquidated && account.meets_requirement() { return nothing }
+    let asked: u64 = round_down_to_step(liquidator_max, m.step_size)?
+    if asked == 0 { fail .Invalid }
+    let price: i64 = if m.settlement { m.expiry_price } else { m.oracle.price }
+    let held: W = abs(i(p.base))
+    let size: u64 = held.lo
+    let ratio: u64 = to_u32(add(u(margin_ratio(m, held, .Maintenance)?), u(account.ask.buffer))?)?
+    let fee: u64 = liquidation_fee(m.liquidator_fee, max_liquidation_fee(m)?, clock.last_active_slot, clock.slot)?
+    let cut: u64 = insurance_fee(shortage, size, ratio, fee, price, quote_price, m.if_liquidation_fee)?
+    let cover: u64 = base_to_cover(shortage, ratio, fee, cut, price, quote_price)?
+    if cover != NO_PRICE_COVERS { cover = round_up_to_step(cover, m.step_size)? }
+    let share: W = max_share(shortage, clock.slot, clock.last_active_slot, clock.initial_share, clock.duration, clock.margin_freed)?
+    let allowed: u64 = to_u64(div(mul(u(cover), share)?, u(10000))?)?
+    if allowed == 0 { return nothing }
+    // A position under 50 quote units may be taken whole.
+    let small: u64 = if gt(base_value(held, price)?, u(50000000)) { 0u64 } else { size }
+    let want: u64 = if allowed > small { allowed } else { small }
+    let capped: u64 = if size < asked { size } else { asked }
+    let stepped: u64 = round_up_to_step(if capped < want { capped } else { want }, m.step_size)?
+    // A position that is not a whole number of steps must not be turned over by the rounding.
+    let take: u64 = if stepped < size { stepped } else { size }
+    let value: u64 = to_u64(base_value(u(take), price)?)?
+    let liquidator: u64 = to_u64(div(mul(u(value), u(fee))?, u(1000000))?)?
+    let insurance: u64 = to_u64(div(mul(u(value), u(cut))?, u(1000000))?)?
+    let long: bool = p.base > 0
+    let fees: W = add(u(liquidator), u(insurance))?
+    let base_after: W = if long { sub(i(p.base), u(take))? } else { add(i(p.base), u(take))? }
+    let quote_after: W = sub(if long { add(i(p.quote), u(value))? } else { sub(i(p.quote), u(value))? }, fees)?
+    p.base = to_i64(base_after)?
+    p.quote = to_i64(quote_after)?
+    Plan { base: take, quote_value: value, liquidator_fee: liquidator, insurance_fee: insurance, position: p }
+}
+
+// ---------------------------------------------------------------- the liquidation price
+
+/// The oracle prices at which the account stops meeting maintenance margin: the highest such price
+/// below the current one and the lowest above it, 0 where there is none.
+@derive(Copy)
+pub struct Prices {
+    pub below: i64
+    pub above: i64
+    /// Already under maintenance at the current price.
+    pub now: bool
+}
+
+priv const PRICE_CEILING: i64 = 1000000000000000i64
+
+priv fn healthy_at(rest: Account, m: PerpMarket, quote_market: SpotMarket, p: PerpPosition, g: Guard, price: i64) -> bool fails { Refusal } {
+    let moved: PerpMarket = m
+    moved.oracle.price = price
+    moved.oracle.twap = price
+    moved.oracle.twap5 = price
+    let account: Account = rest
+    add_perp(mut account, moved, quote_market, p, g)?
+    account.meets_requirement()
+}
+
+/// `rest` is the account with every other position already added at Maintenance; only this market's
+/// price moves. Collateral less requirement is concave in this price (a loss counts in full, a gain
+/// in part, and the requirement is a straight line), so on each side of a healthy price there is at
+/// most one crossing and halving finds it. The divisions round, so with open orders health can flicker for
+/// a few price units (10^-6) around the crossing: the price returned is one such point, not always the
+/// outermost.
+pub fn liquidation_prices(rest: Account, m: PerpMarket, quote_market: SpotMarket, p: PerpPosition, g: Guard) -> Prices fails { Refusal } {
+    let current: i64 = m.oracle.price
+    if current <= 0 || current > PRICE_CEILING { fail .Oracle }
+    if !healthy_at(rest, m, quote_market, p, g, current)? { return Prices { below: 0i64, above: 0i64, now: true } }
+    let below: i64 = 0i64
+    if !healthy_at(rest, m, quote_market, p, g, 1i64)? {
+        let bad: i64 = 1i64
+        let good: i64 = current
+        while good - bad > 1 {
+            let mid: i64 = bad + (good - bad) / 2i64
+            if healthy_at(rest, m, quote_market, p, g, mid)? { good = mid } else { bad = mid }
+        }
+        below = bad
+    }
+    let above: i64 = 0i64
+    if !healthy_at(rest, m, quote_market, p, g, PRICE_CEILING)? {
+        let good: i64 = current
+        let bad: i64 = PRICE_CEILING
+        while bad - good > 1 {
+            let mid: i64 = good + (bad - good) / 2i64
+            if healthy_at(rest, m, quote_market, p, g, mid)? { good = mid } else { bad = mid }
+        }
+        above = bad
+    }
+    Prices { below: below, above: above, now: false }
+}

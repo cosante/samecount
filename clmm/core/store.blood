@@ -1,0 +1,82 @@
+namespace clmm
+
+// The whole pool as one flat array of 64-bit words, so that the same bytes mean the same pool in a
+// test, in a Solana account and in Stylus storage. Word 0 to HEADER-1 is the pool, then the ticks
+// (sorted by index, only initialised ones), then the positions.
+
+/// The one thing this package needs from the chain it runs on: reading and writing its own words.
+/// It cannot move money, call a program or read who is asking.
+pub service Store {
+    fn get(i: u64) -> u64;
+    fn set(i: u64, value: u64);
+}
+
+pub const MAGIC: u64 = 0x31_4d4d_4c43u64
+pub const MAX_TICKS: u64 = 64u64
+pub const MAX_POSITIONS: u64 = 32u64
+
+// Pool header.
+pub const P_MAGIC: u64 = 0u64
+pub const P_SPACING: u64 = 1u64
+pub const P_FEE_RATE: u64 = 2u64
+pub const P_PROTOCOL_RATE: u64 = 3u64
+pub const P_FUND_RATE: u64 = 4u64
+/// 0: the fee is taken from the input; 1: always token 0; 2: always token 1.
+pub const P_FEE_ON: u64 = 5u64
+pub const P_PRICE: u64 = 6u64
+pub const P_TICK: u64 = 8u64
+pub const P_LIQUIDITY: u64 = 9u64
+pub const P_GROWTH_0: u64 = 11u64
+pub const P_GROWTH_1: u64 = 13u64
+pub const P_PROTOCOL_0: u64 = 15u64
+pub const P_PROTOCOL_1: u64 = 16u64
+pub const P_FUND_0: u64 = 17u64
+pub const P_FUND_1: u64 = 18u64
+/// What the pool holds of each token.
+pub const P_VAULT_0: u64 = 19u64
+pub const P_VAULT_1: u64 = 20u64
+pub const P_TICKS: u64 = 21u64
+pub const HEADER: u64 = 24u64
+
+// One tick: index (biased), gross liquidity, net liquidity (magnitude and sign), growth outside.
+pub const T_INDEX: u64 = 0u64
+pub const T_GROSS: u64 = 1u64
+pub const T_NET: u64 = 3u64
+pub const T_NET_NEGATIVE: u64 = 5u64
+pub const T_OUTSIDE_0: u64 = 6u64
+pub const T_OUTSIDE_1: u64 = 8u64
+pub const TICK_WORDS: u64 = 10u64
+pub const TICKS_AT: u64 = 24u64
+
+// One position: owner (4 words), ticks, liquidity, growth inside at the last update, fees owed.
+pub const Q_OWNER: u64 = 0u64
+pub const Q_LOWER: u64 = 4u64
+pub const Q_UPPER: u64 = 5u64
+pub const Q_LIQUIDITY: u64 = 6u64
+pub const Q_INSIDE_0: u64 = 8u64
+pub const Q_INSIDE_1: u64 = 10u64
+pub const Q_OWED_0: u64 = 12u64
+pub const Q_OWED_1: u64 = 13u64
+pub const POSITION_WORDS: u64 = 14u64
+pub const POSITIONS_AT: u64 = 664u64
+
+/// Words a pool takes.
+pub const POOL_WORDS: u64 = 1112u64
+
+pub fn get_u128(at: u64) -> num.U256 needs { Store } {
+    num.U256 { w: [Store.get(at), Store.get(at + 1), 0u64, 0u64] }
+}
+
+pub fn set_u128(at: u64, value: num.U256) needs { Store } {
+    Store.set(at, value.w[0])
+    Store.set(at + 1, value.w[1])
+}
+
+/// Ticks are stored shifted by 2^20 so that a word holds them unsigned.
+pub fn pack_tick(t: i64) -> u64 { (t + 1048576).to_u64() }
+
+/// A word no tick packs to comes out past MAX_TICK, so that it is refused and never traps.
+pub fn unpack_tick(v: u64) -> i64 {
+    if v > 0x20_0000u64 { return 1048576 }
+    v.to_i64() - 1048576
+}

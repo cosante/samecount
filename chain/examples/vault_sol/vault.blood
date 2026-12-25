@@ -1,0 +1,72 @@
+namespace vault_sol
+
+// A vault for SOL. The state account (owned by this program) records whose it is; the money sits in
+// the program address ["purse", state], which only this program can sign for.
+//
+// State: [0..8] tag, [8..40] owner, [40..48] balance.
+// Accounts: owner (signer), state, purse, system program.
+// Data: 0 open | 1 deposit, amount u64 | 2 withdraw, amount u64; then the purse's bump (u8) last.
+
+const TAG: u64 = 0x31_544c_5541_56u64
+const STATE_LEN: u64 = 48
+const OWNER: u64 = 8
+const BALANCE: u64 = 40
+
+/// Only reads: the compiler would refuse a write here.
+pub fn balance_of(state: sol.Account, owner: sol.Account) -> u64 needs { sol.Reads } fails { sol.Fault } {
+    sol.require_data(state, STATE_LEN)?
+    if sol.Reads.u64(state, 0) != TAG { fail .WrongAccount }
+    if sol.Reads.key(state, OWNER) != owner.key { fail .WrongOwner }
+    sol.Reads.u64(state, BALANCE)
+}
+
+pub fn run(c: sol.Context) needs { sol.Reads, sol.Writes, sol.Tokens } fails { sol.Fault } {
+    let owner = c.account(0)?
+    let state = c.account(1)?
+    let purse = c.account(2)?
+    let system = c.account(3)?
+    let tag: u8 = c.u8(0)?
+
+    sol.require_signer(owner)?
+    sol.require_writable(state)?
+    sol.require_owner(state, c.program)?
+    sol.require_data(state, STATE_LEN)?
+
+    if tag == 0 {
+        // The state account signs when it is opened, so nobody else can claim it first.
+        sol.require_signer(state)?
+        if sol.Reads.u64(state, 0) != 0 { fail .AlreadyInUse }
+        sol.Writes.set_u64(state, 0, TAG)
+        sol.Writes.set_key(state, OWNER, owner.key)
+        return
+    }
+
+    if tag != 1 && tag != 2 { fail .UnknownInstruction }
+    let amount: u64 = c.u64(1)?
+    let seeds = sol.Signer { key_a: sol.seed_of(state), key_b: 0u64, bump: c.u8(9)?.to_u64() }
+    if !sol.Reads.is_pda(c, purse, b"purse", seeds) { fail .WrongAccount }
+    let balance: u64 = balance_of(state, owner)?
+
+    if tag == 1 {
+        if balance > std.u64.MAX - amount { fail .Overflow }
+        sol.Tokens.send(system, owner, purse, amount)?
+        sol.Writes.set_u64(state, BALANCE, balance + amount)
+    } else {
+        if amount > balance { fail .Insufficient }
+        sol.Writes.set_u64(state, BALANCE, balance - amount)
+        sol.Tokens.send_signed(system, purse, owner, amount, b"purse", seeds)?
+    }
+}
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, sol.Base } {
+        provide { sol.Reads.Live, sol.Writes.Live, sol.Tokens.Live } {
+            try {
+                let c = sol.parse(input)?
+                run(c)?
+                0u64
+            } catch { fault => fault.code() }
+        }
+    }
+}

@@ -1,0 +1,53 @@
+namespace maker
+
+// What both simulated venues share: the world's assumptions, our balances, and the books.
+//
+// Two kinds of traders hit a venue. Arbitrageurs know the current fair price and move the pool to
+// the edge of its fee. Other takers trade `share` of the volume the outside venues printed that
+// second, and only while the pool is within `tolerance` of the fair price. Our orders act `latency`
+// seconds after the price they were computed from, so the arbitrageur picks off what went stale.
+// This is a model, not a market: its assumptions are the World below, and they are journaled.
+
+pub const CLMM: u64 = 0
+pub const BINS: u64 = 1
+
+pub const WORLD_WORDS: u64 = 7
+
+@derive(Copy)
+pub struct World {
+    pub venue: u64        // CLMM or BINS
+    pub fee_ppm: u64      // pool fee, millionths of the amount paid in
+    pub tx_cost: u64      // micro-USDC per transaction we send
+    pub share_ppm: u64    // part of the outside venues' taker volume offered to this pool
+    pub tolerance: u64    // pips beyond the fee that an ordinary taker still accepts
+    pub others: u64       // micro-USDC of everyone else's liquidity, spread over +-10 %
+    pub capital: u64      // our starting capital, micro-USDC, half of it in SOL
+}
+
+pub fn world_words(w: World) -> [u64; 7] {
+    [w.venue, w.fee_ppm, w.tx_cost, w.share_ppm, w.tolerance, w.others, w.capital]
+}
+
+pub fn world_of(w: [u64; 7]) -> World {
+    World { venue: w[0], fee_ppm: w[1], tx_cost: w[2], share_ppm: w[3], tolerance: w[4], others: w[5], capital: w[6] }
+}
+
+/// Our money outside the pool, and what happened to the money inside it.
+@derive(Copy)
+pub struct Books {
+    pub sol: u64             // lamports in the wallet
+    pub usdc: u64            // micro-USDC in the wallet
+    pub fees: u64            // pool fees earned, micro-USDC at the price of the moment
+    pub traded_arb: u64      // USDC through our liquidity, by who was on the other side
+    pub traded_other: u64
+}
+
+/// Lamports and micro-USDC.
+@derive(Copy)
+pub struct Balance {
+    pub sol: u64
+    pub usdc: u64
+}
+
+pub fn lower(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn higher(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

@@ -1,0 +1,31 @@
+namespace probe_stylus
+
+// The differential probe as a Stylus module: 224 little-endian words in, 40 out.
+pub fn run() needs { stylus.Env, stylus.Out } {
+    let input: [u8; 1792] = [0u8; 1792]
+    stylus.Env.args(mut input)
+    let d: [u64; 224] = [0u64; 224]
+    for w in 0..probe.IN {
+        let v: u64 = 0
+        for k in 0..8u64 { v |= input[w * 8 + k].to_u64() << (k * 8) }
+        d[w] = v
+    }
+    let out: [u64; 40] = [0u64; 40]
+    probe.eval(d, mut out)
+    let bytes: [u8; 320] = [0u8; 320]
+    for w in 0..probe.OUT {
+        for k in 0..8u64 { bytes[w * 8 + k] = (out[w] >> (k * 8)).to_u8() }
+    }
+    stylus.Out.result(bytes)
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    if len != 1792u32 { return 1u32 }
+    provide { stylus.Base } {
+        provide { stylus.Env.Live, stylus.Out.Live } {
+            run()
+            0u32
+        }
+    }
+}

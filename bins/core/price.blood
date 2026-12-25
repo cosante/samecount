@@ -1,0 +1,51 @@
+namespace bins
+
+// Bin prices. Formula: P_i = (1 + bin_step / 10_000)^i, in Q64.64.
+// Source: Liquidity Book whitepaper (LB), section 3.2 "Bin Price"; Meteora docs, "DLMM Formulas",
+// "Bin Price". Bin ids are unsigned with ZERO_ID standing for i = 0, as in LB.
+
+/// The id whose price is 1.
+pub const ZERO_ID: u64 = 8388608u64
+pub const MAX_BIN_STEP: u64 = 400u64
+/// Prices are kept inside [2^-32, 2^32], so that a bin's value fits and no product overflows.
+const PRICE_FLOOR: u64 = 0x1_0000_0000u64
+
+/// 2^64 as U256: the number 1 in Q64.64.
+pub fn one_q64() -> num.U256 { num.from_u128(1u64, 0u64) }
+
+/// 1 + bin_step / 10_000 in Q64.64, rounded down.
+pub fn ratio_of(bin_step: u64) -> num.U256 fails { Fault, num.MathError } {
+    if bin_step == 0 || bin_step > MAX_BIN_STEP { fail Fault.BadParams }
+    num.mul_div_down(num.from_u64(10000u64 + bin_step), one_q64(), num.from_u64(10000u64))?
+}
+
+priv fn in_range(p: num.U256) fails { Fault } {
+    if num.lt(p, num.from_u64(PRICE_FLOOR)) || p.w[3] != 0 || p.w[2] != 0 || p.w[1] >= PRICE_FLOOR {
+        fail Fault.PriceRange
+    }
+}
+
+/// The price of bin `id` by squaring, each step rounded down; ids below ZERO_ID take the inverse.
+pub fn price_of(bin_step: u64, id: u64) -> num.U256 fails { Fault, num.MathError } {
+    let e: u64 = if id >= ZERO_ID { id - ZERO_ID } else { ZERO_ID - id }
+    let base: num.U256 = ratio_of(bin_step)?
+    let p: num.U256 = one_q64()
+    while e > 0 {
+        if e & 1 == 1 {
+            p = num.mul_div_down(p, base, one_q64())?
+            in_range(p)?
+        }
+        e >>= 1
+        if e > 0 {
+            base = num.mul_div_down(base, base, one_q64())?
+            in_range(base)?
+        }
+    }
+    if id < ZERO_ID {
+        p = num.div(num.from_u128(1u64 << 63, 0u64), p)?
+        // 2^127 / p, doubled: the same as floor(2^128 / p) up to the last bit, and it fits.
+        p = num.add(p, p)?
+    }
+    in_range(p)?
+    p
+}

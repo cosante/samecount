@@ -1,0 +1,42 @@
+account margin: 200,000 cases, 149,242 answered, 50,758 refused by both, 109,015 below requirement
+funding charge: 50,000 cases, 46,282 answered, 3,718 refused by both
+funding rate and payment: 50,000 cases, 39,770 answered, 10,230 refused by both
+liquidation maths: 50,000 cases, 45,140 answered, 4,860 refused by both
+oracle guards: 50,000 cases, 46,616 answered, 3,384 refused by both
+size weights: 50,000 cases, 49,643 answered, 357 refused by both
+no differences (seed 1, 80 s)
+account margin: 200,000 cases, 149,350 answered, 50,650 refused by both, 109,231 below requirement
+funding charge: 50,000 cases, 46,306 answered, 3,694 refused by both
+funding rate and payment: 50,000 cases, 39,626 answered, 10,374 refused by both
+liquidation maths: 50,000 cases, 45,155 answered, 4,845 refused by both
+oracle guards: 50,000 cases, 46,720 answered, 3,280 refused by both
+size weights: 50,000 cases, 49,595 answered, 405 refused by both
+no differences (seed 2, 60 s)
+account margin: 200,000 cases, 149,225 answered, 50,775 refused by both, 109,182 below requirement
+funding charge: 50,000 cases, 46,340 answered, 3,660 refused by both
+funding rate and payment: 50,000 cases, 39,861 answered, 10,139 refused by both
+liquidation maths: 50,000 cases, 45,179 answered, 4,821 refused by both
+oracle guards: 50,000 cases, 46,631 answered, 3,369 refused by both
+size weights: 50,000 cases, 49,604 answered, 396 refused by both
+no differences (seed 3, 76 s)
+account margin: 200,000 cases, 148,936 answered, 51,064 refused by both, 108,967 below requirement
+funding charge: 50,000 cases, 46,337 answered, 3,663 refused by both
+funding rate and payment: 50,000 cases, 39,535 answered, 10,465 refused by both
+liquidation maths: 50,000 cases, 45,217 answered, 4,783 refused by both
+oracle guards: 50,000 cases, 46,543 answered, 3,457 refused by both
+size weights: 50,000 cases, 49,648 answered, 352 refused by both
+no differences (seed 4, 38 s)
+account margin: 200,000 cases, 149,537 answered, 50,463 refused by both, 109,565 below requirement
+funding charge: 50,000 cases, 46,365 answered, 3,635 refused by both
+funding rate and payment: 50,000 cases, 39,728 answered, 10,272 refused by both
+liquidation maths: 50,000 cases, 45,270 answered, 4,730 refused by both
+oracle guards: 50,000 cases, 46,672 answered, 3,328 refused by both
+size weights: 50,000 cases, 49,630 answered, 370 refused by both
+no differences (seed 5, 32 s)
+account margin: 200,000 cases, 149,185 answered, 50,815 refused by both, 109,266 below requirement
+funding charge: 50,000 cases, 46,252 answered, 3,748 refused by both
+funding rate and payment: 50,000 cases, 39,505 answered, 10,495 refused by both
+liquidation maths: 50,000 cases, 45,223 answered, 4,777 refused by both
+oracle guards: 50,000 cases, 46,624 answered, 3,376 refused by both
+size weights: 50,000 cases, 49,615 answered, 385 refused by both
+no differences (seed 6, 27 s)

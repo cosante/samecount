@@ -1,0 +1,5 @@
+Package {
+    name: "clmm"
+    entry: "clmm.main"
+    deps: [ Dep { name: "num", source: .Path { path: "../../num" } } ]
+}

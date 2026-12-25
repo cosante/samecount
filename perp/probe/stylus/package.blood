@@ -1,0 +1,11 @@
+Package {
+    name: "probe_stylus"
+    entry: "probe_stylus.main"
+    ffi: Ffi {
+        symbols: ["user_entrypoint"]
+    }
+    deps: [
+        Dep { name: "stylus", source: .Path { path: "../../../chain/stylus" }, allow_ffi: true },
+        Dep { name: "probe", source: .Path { path: "../shared" } }
+    ]
+}

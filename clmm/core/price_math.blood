@@ -1,0 +1,160 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm),
+// programs/amm/src/libraries/sqrt_price_math.rs, liquidity_math.rs and full_math.rs (mul_pow2_div_*).
+// Changed: written in Blood on num.U256 with explicit range checks where Rust's types had them.
+
+/// The next price after adding or taking `amount` of token 0, rounded up.
+pub fn next_price_from_amount_0(price: num.U256, liquidity: num.U256, amount: u64, add: bool) -> num.U256 fails { Fault } {
+    if amount == 0 { return price }
+    let numerator: num.U256 = shl64(liquidity)
+    let product: num.U256 = times(num.from_u64(amount), price)?
+    let denominator: num.U256 = if add { sum(numerator, product)? } else { diff(numerator, product)? }
+    to_u128(muldiv_up(numerator, price, denominator)?)?
+}
+
+/// The next price after adding or taking `amount` of token 1, rounded down.
+pub fn next_price_from_amount_1(price: num.U256, liquidity: num.U256, amount: u64, add: bool) -> num.U256 fails { Fault } {
+    if amount == 0 { return price }
+    let shifted: num.U256 = shl64(num.from_u64(amount))
+    if num.is_zero(liquidity) { fail .ZeroLiquidity }
+    let quotient: num.U256 = over(shifted, liquidity)?
+    if add {
+        to_u128(sum(price, to_u128(quotient)?)?)?
+    } else {
+        let rest: bool = !num.is_zero(try { num.rem(shifted, liquidity)? } catch { _ => fail .Overflow })
+        let up: num.U256 = if rest { sum(quotient, num.ONE)? } else { quotient }
+        diff(price, to_u128(up)?)?
+    }
+}
+
+priv fn check_price_and_liquidity(price: num.U256, liquidity: num.U256) fails { Fault } {
+    if num.lt(price, MIN_SQRT_PRICE) || !num.lt(price, MAX_SQRT_PRICE) { fail .PriceRange }
+    if num.is_zero(liquidity) { fail .ZeroLiquidity }
+}
+
+pub fn next_price_from_input(price: num.U256, liquidity: num.U256, amount: u64, zero_for_one: bool) -> num.U256 fails { Fault } {
+    check_price_and_liquidity(price, liquidity)?
+    if zero_for_one {
+        next_price_from_amount_0(price, liquidity, amount, true)?
+    } else {
+        next_price_from_amount_1(price, liquidity, amount, true)?
+    }
+}
+
+pub fn next_price_from_output(price: num.U256, liquidity: num.U256, amount: u64, zero_for_one: bool) -> num.U256 fails { Fault } {
+    check_price_and_liquidity(price, liquidity)?
+    if zero_for_one {
+        next_price_from_amount_1(price, liquidity, amount, false)?
+    } else {
+        next_price_from_amount_0(price, liquidity, amount, false)?
+    }
+}
+
+/// Token 0 between two prices.
+pub fn delta_amount_0(a: num.U256, b: num.U256, liquidity: num.U256, round_up: bool) -> u64 fails { Fault } {
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    if num.is_zero(low) { fail .PriceRange }
+    let numerator: num.U256 = shl64(liquidity)
+    let width: num.U256 = diff(high, low)?
+    let denominator: num.U256 = times(low, high)?
+    let out: num.U256 = if round_up { muldiv_up(numerator, width, denominator)? } else { muldiv(numerator, width, denominator)? }
+    if num.lt(MAX_U64, out) { fail .TokenOverflow }
+    out.w[0]
+}
+
+/// Token 1 between two prices.
+pub fn delta_amount_1(a: num.U256, b: num.U256, liquidity: num.U256, round_up: bool) -> u64 fails { Fault } {
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    let width: num.U256 = diff(high, low)?
+    let out: num.U256 = if round_up { muldiv_up(liquidity, width, Q64)? } else { muldiv(liquidity, width, Q64)? }
+    if num.lt(MAX_U64, out) { fail .TokenOverflow }
+    out.w[0]
+}
+
+@derive(Copy)
+pub struct Amounts {
+    pub amount_0: u64
+    pub amount_1: u64
+}
+
+@derive(Copy)
+pub struct InOut {
+    pub amount_in: u64
+    pub amount_out: u64
+}
+
+/// `x * 2^64 / d`, the whole way in 512 bits.
+priv fn over_q64(x: num.U256, d: num.U256, up: bool) -> num.U256 fails { Fault } {
+    if up { muldiv_up(x, Q64, d)? } else { muldiv(x, Q64, d)? }
+}
+
+/// What a swap across the whole step takes in and gives out.
+pub fn delta_amounts_for_swap(a: num.U256, b: num.U256, liquidity: num.U256, zero_for_one: bool) -> InOut fails { Fault } {
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    if num.is_zero(low) { fail .PriceRange }
+    let amount_1_x64: num.U256 = times(liquidity, diff(high, low)?)?
+    let product: num.U256 = times(low, high)?
+    let amount_in: num.U256 = num.ZERO
+    let amount_out: num.U256 = num.ZERO
+    if zero_for_one {
+        amount_in = over_q64(amount_1_x64, product, true)?
+        amount_out = shr64(amount_1_x64)
+    } else {
+        amount_in = shr64(sum(amount_1_x64, MAX_U64)?)
+        amount_out = over_q64(amount_1_x64, product, false)?
+    }
+    if num.lt(MAX_U64, amount_in) { fail .TokenOverflow }
+    if num.lt(MAX_U64, amount_out) { fail .TokenOverflow }
+    InOut { amount_in: amount_in.w[0], amount_out: amount_out.w[0] }
+}
+
+/// The tokens a change of `liquidity` over [lower, upper] is worth at the current price: rounded up
+/// when it comes in (`removing` false), down when it goes out.
+pub fn delta_amounts(tick: i64, price: num.U256, lower: i64, upper: i64, liquidity: num.U256, removing: bool) -> Amounts fails { Fault } {
+    let up: bool = !removing
+    let amount_0: u64 = 0
+    let amount_1: u64 = 0
+    if tick < lower {
+        amount_0 = delta_amount_0(sqrt_price_at_tick(lower)?, sqrt_price_at_tick(upper)?, liquidity, up)?
+    } else if tick < upper {
+        amount_0 = delta_amount_0(price, sqrt_price_at_tick(upper)?, liquidity, up)?
+        amount_1 = delta_amount_1(sqrt_price_at_tick(lower)?, price, liquidity, up)?
+    } else {
+        amount_1 = delta_amount_1(sqrt_price_at_tick(lower)?, sqrt_price_at_tick(upper)?, liquidity, up)?
+    }
+    Amounts { amount_0, amount_1 }
+}
+
+pub fn liquidity_from_amount_0(a: num.U256, b: num.U256, amount: u64) -> num.U256 fails { Fault } {
+    if amount == 0 { return num.ZERO }
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    let middle: num.U256 = to_u128(muldiv(low, high, Q64)?)?
+    to_u128(muldiv(num.from_u64(amount), middle, diff(high, low)?)?)?
+}
+
+pub fn liquidity_from_amount_1(a: num.U256, b: num.U256, amount: u64) -> num.U256 fails { Fault } {
+    if amount == 0 { return num.ZERO }
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    to_u128(muldiv(num.from_u64(amount), Q64, diff(high, low)?)?)?
+}
+
+/// The most liquidity that two amounts pay for over [a, b] at `price`.
+pub fn liquidity_from_amounts(price: num.U256, a: num.U256, b: num.U256, amount_0: u64, amount_1: u64) -> num.U256 fails { Fault } {
+    let low: num.U256 = if num.lt(b, a) { b } else { a }
+    let high: num.U256 = if num.lt(b, a) { a } else { b }
+    if !num.lt(low, price) {
+        liquidity_from_amount_0(low, high, amount_0)?
+    } else if num.lt(price, high) {
+        let x: num.U256 = liquidity_from_amount_0(price, high, amount_0)?
+        let y: num.U256 = liquidity_from_amount_1(low, price, amount_1)?
+        if num.lt(y, x) { y } else { x }
+    } else {
+        liquidity_from_amount_1(low, high, amount_1)?
+    }
+}

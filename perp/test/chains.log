@@ -1,0 +1,12 @@
+stylus (mock host): 120,000 cases against upstream, 0 differences
+solana (litesvm): 120,000 cases against upstream, 0 differences
+
+compute units, whole program: read 224 words, compute, write 40 (answered cases)
+| | median | 99th percentile | largest |
+|---|---|---|---|
+| account margin | 26,277 | 45,821 | 65,369 |
+| funding charge | 5,418 | 8,064 | 9,424 |
+| funding rate and payment | 5,870 | 6,352 | 6,808 |
+| liquidation maths | 4,908 | 7,279 | 9,000 |
+| oracle guards | 5,241 | 5,303 | 5,345 |
+| size weights | 7,820 | 15,482 | 17,590 |

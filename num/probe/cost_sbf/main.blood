@@ -1,0 +1,22 @@
+namespace cost_sbf
+
+// The smallest program around one mul_div, to measure it. Instruction data: a, b, d as u64.
+// Built twice by num/test/cost.mjs: the difference to `base` is the price of the arithmetic.
+priv fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        let a: u64 = word(input + 16)
+        let b: u64 = word(input + 24)
+        let d: u64 = word(input + 32)
+        let wide: u64 = word(input + 40)
+        let x: num.U256 = num.U256 { w: [a, wide, wide, 0u64] }
+        let y: num.U256 = num.U256 { w: [b, wide, 0u64, 0u64] }
+        let z: num.U256 = num.U256 { w: [d, wide, 0u64, 0u64] }
+        try {
+            let q = num.mul_div_down(x, y, z)?
+            if q.w[0] == 7 { 1u64 } else { 0u64 }
+        } catch { _ => 2u64 }
+    }
+}

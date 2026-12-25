@@ -1,0 +1,14 @@
+Package {
+    name: "bins_model"
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../../num" }
+        }
+        Dep {
+            name: "bins"
+            source: .Path { path: "../core" }
+        }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

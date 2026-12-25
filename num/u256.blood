@@ -1,0 +1,285 @@
+namespace num
+
+// 256-bit unsigned integers, the same on Solana, on Stylus and in the bot. Nothing wraps: what does
+// not fit fails. No 128-bit arithmetic and no floating point: every product is of two 32-bit digits,
+// so all three targets run the same steps.
+
+/// Four little-endian 64-bit limbs: `w[0]` is the lowest.
+@derive(Copy, Eq)
+pub struct U256 {
+    pub w: [u64; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub enum MathError {
+    Overflow
+    Underflow
+    DivideByZero
+}
+
+pub const ZERO: U256 = U256 { w: [0u64, 0u64, 0u64, 0u64] }
+pub const ONE: U256 = U256 { w: [1u64, 0u64, 0u64, 0u64] }
+pub const MAX: U256 = U256 { w: [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64] }
+
+pub fn from_u64(v: u64) -> U256 { U256 { w: [v, 0u64, 0u64, 0u64] } }
+
+/// `hi * 2^64 + lo`, a u128 such as a liquidity or a Q64.64 price.
+pub fn from_u128(hi: u64, lo: u64) -> U256 { U256 { w: [lo, hi, 0u64, 0u64] } }
+
+pub fn to_u64(x: U256) -> u64 fails { MathError } {
+    if x.w[1] | x.w[2] | x.w[3] != 0 { fail .Overflow }
+    x.w[0]
+}
+
+pub fn is_zero(x: U256) -> bool { x.w[0] | x.w[1] | x.w[2] | x.w[3] == 0 }
+
+pub fn lt(a: U256, b: U256) -> bool {
+    for k in 0..4u64 {
+        let i: u64 = 3 - k
+        if a.w[i] != b.w[i] { return a.w[i] < b.w[i] }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn add(a: U256, b: U256) -> U256 fails { MathError } {
+    let r: [u64; 4] = [0u64; 4]
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let s: u64 = a.w[i] + b.w[i]
+        let t: u64 = s + carry
+        carry = if s < a.w[i] || t < s { 1u64 } else { 0u64 }
+        r[i] = t
+    }
+    if carry != 0 { fail .Overflow }
+    U256 { w: r }
+}
+
+@overflow(wrap)
+pub fn sub(a: U256, b: U256) -> U256 fails { MathError } {
+    let r: [u64; 4] = [0u64; 4]
+    let borrow: u64 = 0
+    for i in 0..4u64 {
+        let s: u64 = a.w[i] - b.w[i]
+        let t: u64 = s - borrow
+        borrow = if a.w[i] < b.w[i] || s < borrow { 1u64 } else { 0u64 }
+        r[i] = t
+    }
+    if borrow != 0 { fail .Underflow }
+    U256 { w: r }
+}
+
+pub fn mul(a: U256, b: U256) -> U256 fails { MathError } {
+    low_half(product(a, b))?
+}
+
+/// `a / b`, rounded down.
+pub fn div(a: U256, b: U256) -> U256 fails { MathError } {
+    let n: [u32; 16] = [0u32; 16]
+    spread(mut n, a)
+    let out = divide(n, b)?
+    low_half(out.quotient)?
+}
+
+/// The remainder of `a / b`.
+pub fn rem(a: U256, b: U256) -> U256 fails { MathError } {
+    let n: [u32; 16] = [0u32; 16]
+    spread(mut n, a)
+    let out = divide(n, b)?
+    out.remainder
+}
+
+/// `a * b / d` rounded down, with the product held in 512 bits.
+pub fn mul_div_down(a: U256, b: U256, d: U256) -> U256 fails { MathError } {
+    let out = divide(product(a, b), d)?
+    low_half(out.quotient)?
+}
+
+/// `a * b / d` rounded up, with the product held in 512 bits.
+pub fn mul_div_up(a: U256, b: U256, d: U256) -> U256 fails { MathError } {
+    let out = divide(product(a, b), d)?
+    let q: U256 = low_half(out.quotient)?
+    if is_zero(out.remainder) { q } else { add(q, ONE)? }
+}
+
+/// The largest `r` with `r * r <= n` (Newton's iteration from above).
+pub fn sqrt(n: U256) -> U256 fails { MathError } {
+    if is_zero(n) { return ZERO }
+    let x: U256 = power_of_two((bit_length(n) + 1) / 2)
+    loop {
+        let y: U256 = halve(add(x, div(n, x)?)?)
+        if !lt(y, x) { return x }
+        x = y
+    }
+}
+
+// ---------------------------------------------------------------- 32-bit digits
+
+priv const LOW: u64 = 0xffff_ffffu64
+priv const BASE: u64 = 0x1_0000_0000u64
+
+priv struct Division {
+    quotient: [u32; 16]
+    remainder: U256
+}
+
+priv fn spread(mut digits: [u32], x: U256) {
+    for i in 0..4u64 {
+        digits[i * 2] = (x.w[i] & LOW).to_u32()
+        digits[i * 2 + 1] = (x.w[i] >> 32).to_u32()
+    }
+}
+
+priv fn low_half(digits: [u32; 16]) -> U256 fails { MathError } {
+    for i in 8..16u64 { if digits[i] != 0 { fail .Overflow } }
+    let r: [u64; 4] = [0u64; 4]
+    for i in 0..4u64 { r[i] = digits[i * 2].to_u64() | (digits[i * 2 + 1].to_u64() << 32) }
+    U256 { w: r }
+}
+
+/// How many digits are in use.
+priv fn used(digits: [u32]) -> u64 {
+    let n: u64 = digits.len()
+    while n > 0 && digits[n - 1] == 0 { n -= 1 }
+    n
+}
+
+/// The full product. `digit * digit + digit + digit` is at most 2^64 - 1, so nothing can overflow.
+priv fn product(a: U256, b: U256) -> [u32; 16] {
+    let x: [u32; 8] = [0u32; 8]
+    let y: [u32; 8] = [0u32; 8]
+    spread(mut x, a)
+    spread(mut y, b)
+    let r: [u32; 16] = [0u32; 16]
+    let n: u64 = used(x)
+    let m: u64 = used(y)
+    for i in 0..n {
+        let carry: u64 = 0
+        for j in 0..m {
+            let t: u64 = x[i].to_u64() * y[j].to_u64() + r[i + j].to_u64() + carry
+            r[i + j] = (t & LOW).to_u32()
+            carry = t >> 32
+        }
+        r[i + m] = carry.to_u32()
+    }
+    r
+}
+
+/// Knuth's algorithm D (TAOCP volume 2, 4.3.1) on 32-bit digits.
+priv fn divide(num: [u32; 16], by: U256) -> Division fails { MathError } {
+    let v: [u32; 8] = [0u32; 8]
+    spread(mut v, by)
+    let n: u64 = used(v)
+    if n == 0 { fail .DivideByZero }
+    let m: u64 = used(num)
+    let q: [u32; 16] = [0u32; 16]
+    if n == 1 {
+        let d: u64 = v[0].to_u64()
+        let r: u64 = 0
+        for k in 0..m {
+            let i: u64 = m - 1 - k
+            let cur: u64 = (r << 32) | num[i].to_u64()
+            q[i] = (cur / d).to_u32()
+            r = cur % d
+        }
+        return Division { quotient: q, remainder: from_u64(r) }
+    }
+    if m < n {
+        let r: [u64; 4] = [0u64; 4]
+        for i in 0..4u64 { r[i] = num[i * 2].to_u64() | (num[i * 2 + 1].to_u64() << 32) }
+        return Division { quotient: q, remainder: U256 { w: r } }
+    }
+    // Shift both so the divisor's top digit has its highest bit set.
+    let s: u64 = 0
+    let top: u64 = v[n - 1].to_u64()
+    while (top << s) < 0x8000_0000u64 { s += 1 }
+    let vn: [u32; 8] = [0u32; 8]
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        let below: u64 = if i > 0 { v[i - 1].to_u64() >> (32 - s) } else { 0u64 }
+        vn[i] = (((v[i].to_u64() << s) | below) & LOW).to_u32()
+    }
+    let un: [u32; 17] = [0u32; 17]
+    un[m] = (num[m - 1].to_u64() >> (32 - s)).to_u32()
+    for k in 0..m {
+        let i: u64 = m - 1 - k
+        let below: u64 = if i > 0 { num[i - 1].to_u64() >> (32 - s) } else { 0u64 }
+        un[i] = (((num[i].to_u64() << s) | below) & LOW).to_u32()
+    }
+    let high: u64 = vn[n - 1].to_u64()
+    let next: u64 = vn[n - 2].to_u64()
+    for k in 0..(m - n + 1) {
+        let j: u64 = m - n - k
+        let two: u64 = (un[j + n].to_u64() << 32) | un[j + n - 1].to_u64()
+        let qhat: u64 = two / high
+        let rhat: u64 = two % high
+        while qhat >= BASE || qhat * next > ((rhat << 32) | un[j + n - 2].to_u64()) {
+            qhat -= 1
+            rhat += high
+            if rhat >= BASE { break }
+        }
+        let carry: u64 = 0
+        let borrow: u64 = 0
+        for i in 0..n {
+            let p: u64 = qhat * vn[i].to_u64() + carry
+            carry = p >> 32
+            let take: u64 = (p & LOW) + borrow
+            let have: u64 = un[i + j].to_u64()
+            borrow = if have < take { 1u64 } else { 0u64 }
+            un[i + j] = ((have + (borrow << 32) - take) & LOW).to_u32()
+        }
+        let take: u64 = carry + borrow
+        let have: u64 = un[j + n].to_u64()
+        let negative: bool = have < take
+        un[j + n] = ((have + BASE + BASE - take) & LOW).to_u32()
+        if negative {
+            // qhat was one too large: put the divisor back.
+            qhat -= 1
+            let c: u64 = 0
+            for i in 0..n {
+                let sum: u64 = un[i + j].to_u64() + vn[i].to_u64() + c
+                un[i + j] = (sum & LOW).to_u32()
+                c = sum >> 32
+            }
+            un[j + n] = ((un[j + n].to_u64() + c) & LOW).to_u32()
+        }
+        q[j] = qhat.to_u32()
+    }
+    let r: [u32; 16] = [0u32; 16]
+    for i in 0..n {
+        let above: u64 = (un[i + 1].to_u64() << (32 - s)) & LOW
+        r[i] = ((un[i].to_u64() >> s) | above).to_u32()
+    }
+    Division { quotient: q, remainder: low_half(r)? }
+}
+
+priv fn bit_length(x: U256) -> u64 {
+    for k in 0..4u64 {
+        let i: u64 = 3 - k
+        if x.w[i] != 0 {
+            let n: u64 = 0
+            let v: u64 = x.w[i]
+            while v != 0 {
+                v >>= 1
+                n += 1
+            }
+            return i * 64 + n
+        }
+    }
+    0u64
+}
+
+priv fn power_of_two(bit: u64) -> U256 {
+    let r: [u64; 4] = [0u64; 4]
+    r[bit / 64] = 1u64 << (bit % 64)
+    U256 { w: r }
+}
+
+priv fn halve(x: U256) -> U256 {
+    let r: [u64; 4] = [0u64; 4]
+    for i in 0..4u64 {
+        let above: u64 = if i < 3 { x.w[i + 1] << 63 } else { 0u64 }
+        r[i] = (x.w[i] >> 1) | above
+    }
+    U256 { w: r }
+}

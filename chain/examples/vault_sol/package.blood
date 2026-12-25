@@ -1,0 +1,14 @@
+Package {
+    name: "vault_sol"
+    entry: "vault_sol.main"
+    ffi: Ffi {
+        symbols: ["entrypoint"]
+    }
+    deps: [
+        Dep {
+            name: "sol"
+            source: .Path { path: "../../sol" }
+            allow_ffi: true
+        }
+    ]
+}

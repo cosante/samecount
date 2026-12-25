@@ -1,0 +1,154 @@
+namespace clmm_sbf
+
+// The pool as a Solana program. The pool's numbers live in one account of this program; its tokens
+// sit in two SPL accounts owned by the program address ["auth", state].
+//
+// The pool's maths cannot move money: `clmm` asks only for `clmm.Store`. The transfers are here,
+// and they happen only for the amounts the maths returned.
+//
+// State: clmm.POOL_WORDS words, then vault 0 (32), vault 1 (32), the authority's bump (8).
+// Accounts of 0 (init): admin, state (signer), vault 0, vault 1, authority.
+// Accounts of the others: user (signer), state, user token 0, user token 1, vault 0, vault 1,
+// token program, authority.
+// Data: tag u8, then
+//   0 init      spacing, fee, protocol, fund (u64 each), fee_on u8, price u128, bump u8
+//   1 open      slot u8, lower u64, upper u64 (ticks + 2^20), liquidity u128, max 0, max 1
+//   2 increase  slot u8, liquidity u128, max 0, max 1
+//   3 decrease  slot u8, liquidity u128, min 0, min 1        (liquidity 0 only collects)
+//   4 swap      flags u8 (1: token 0 in, 2: amount is the input), amount, limit u128, threshold
+
+const VAULTS_AT: u64 = 8896u64
+const BUMP_AT: u64 = 8960u64
+const STATE_LEN: u64 = 8968u64
+
+/// The pool's words in the state account.
+layer InAccount(state: sol.Account): clmm.Store needs { sol.Reads, sol.Writes } {
+    fn get(i: u64) -> u64 {
+        sol.Reads.u64(state, i * 8)
+    }
+    fn set(i: u64, value: u64) {
+        sol.Writes.set_u64(state, i * 8, value)
+    }
+}
+
+priv fn u128_at(c: sol.Context, at: u64) -> num.U256 fails { sol.Fault } {
+    num.U256 { w: [c.u64(at)?, c.u64(at + 8)?, 0u64, 0u64] }
+}
+
+priv fn seeds(state: sol.Account, bump: u64) -> sol.Signer {
+    sol.Signer { key_a: sol.seed_of(state), key_b: 0u64, bump }
+}
+
+priv fn create(state: sol.Account, config: clmm.Config, price: num.U256) -> u64 needs { sol.Reads, sol.Writes } {
+    provide { InAccount(state) } {
+        try { clmm.create(config, price)?; 0u64 } catch { refusal => refusal.code() }
+    }
+}
+
+priv fn init(c: sol.Context) -> u64 needs { sol.Reads, sol.Writes } fails { sol.Fault } {
+    let admin = c.account(0)?
+    let state = c.account(1)?
+    let vault_0 = c.account(2)?
+    let vault_1 = c.account(3)?
+    let authority = c.account(4)?
+    sol.require_signer(admin)?
+    sol.require_signer(state)?
+    sol.require_writable(state)?
+    sol.require_owner(state, c.program)?
+    sol.require_data(state, STATE_LEN)?
+    let bump: u64 = c.u8(50)?.to_u64()
+    if !sol.Reads.is_pda(c, authority, b"auth", seeds(state, bump)) { fail .WrongAccount }
+    // Both vaults must already belong to the authority, or their owner could empty the pool.
+    sol.require_owner(vault_0, sol.TOKEN_PROGRAM)?
+    sol.require_owner(vault_1, sol.TOKEN_PROGRAM)?
+    sol.require_data(vault_0, 165u64)?
+    sol.require_data(vault_1, 165u64)?
+    if sol.Reads.key(vault_0, 32) != authority.key || sol.Reads.key(vault_1, 32) != authority.key { fail .WrongOwner }
+    // Nor may anyone else hold a right over them: a close authority could close an empty vault and
+    // open a new one of their own at its address.
+    if sol.Reads.u8(vault_0, 72) != 0u8 || sol.Reads.u8(vault_0, 129) != 0u8 { fail .WrongOwner }
+    if sol.Reads.u8(vault_1, 72) != 0u8 || sol.Reads.u8(vault_1, 129) != 0u8 { fail .WrongOwner }
+    if sol.Reads.key(vault_0, 0) == sol.Reads.key(vault_1, 0) { fail .WrongAccount }
+    let config = clmm.Config { spacing: c.u64(1)?, fee_rate: c.u64(9)?, protocol_rate: c.u64(17)?, fund_rate: c.u64(25)?, fee_on: c.u8(33)?.to_u64() }
+    let price: num.U256 = u128_at(c, 34)?
+    let refused: u64 = create(state, config, price)
+    if refused != 0 { return refused }
+    sol.Writes.set_key(state, VAULTS_AT, vault_0.key)
+    sol.Writes.set_key(state, VAULTS_AT + 32, vault_1.key)
+    sol.Writes.set_u64(state, BUMP_AT, bump)
+    0u64
+}
+
+priv fn decode(c: sol.Context, tag: u8) -> clmm.Request fails { sol.Fault } {
+    let r: clmm.Request = clmm.Request { tag, slot: 0u64, flags: 0u8, amount: 0u64, lower: 0u64, upper: 0u64, size: num.ZERO, bound_0: 0u64, bound_1: 0u64 }
+    if tag == 4 {
+        r.flags = c.u8(1)?
+        r.amount = c.u64(2)?
+        r.size = u128_at(c, 10)?
+        r.bound_0 = c.u64(26)?
+        return r
+    }
+    r.slot = c.u8(1)?.to_u64()
+    if tag == 1 {
+        r.lower = c.u64(2)?
+        r.upper = c.u64(10)?
+        r.size = u128_at(c, 18)?
+        r.bound_0 = c.u64(34)?
+        r.bound_1 = c.u64(42)?
+    } else if tag == 2 || tag == 3 {
+        r.size = u128_at(c, 2)?
+        r.bound_0 = c.u64(18)?
+        r.bound_1 = c.u64(26)?
+    } else {
+        fail .UnknownInstruction
+    }
+    r
+}
+
+/// 0, or the number the pool's maths refused with.
+pub fn run(c: sol.Context) -> u64 needs { sol.Reads, sol.Writes, sol.Tokens } fails { sol.Fault } {
+    let tag: u8 = c.u8(0)?
+    if tag == 0 { return init(c)? }
+    let user = c.account(0)?
+    let state = c.account(1)?
+    let user_0 = c.account(2)?
+    let user_1 = c.account(3)?
+    let vault_0 = c.account(4)?
+    let vault_1 = c.account(5)?
+    let token = c.account(6)?
+    let authority = c.account(7)?
+    sol.require_signer(user)?
+    sol.require_writable(state)?
+    sol.require_owner(state, c.program)?
+    sol.require_data(state, STATE_LEN)?
+    sol.require_key(vault_0, sol.Reads.key(state, VAULTS_AT))?
+    sol.require_key(vault_1, sol.Reads.key(state, VAULTS_AT + 32))?
+    let signer: sol.Signer = seeds(state, sol.Reads.u64(state, BUMP_AT))
+    if !sol.Reads.is_pda(c, authority, b"auth", signer) { fail .WrongAccount }
+
+    let request: clmm.Request = decode(c, tag)?
+    let m: clmm.Moves = clmm.Moves { in_0: 0u64, in_1: 0u64, out_0: 0u64, out_1: 0u64 }
+    let refused: u64 = 0
+    provide { InAccount(state) } {
+        try { m = clmm.operate(request, user.key.w)? } catch { refusal => { refused = refusal.code() } }
+    }
+    if refused != 0 { return refused }
+
+    if m.in_0 != 0 { sol.Tokens.transfer(token, user_0, vault_0, user, m.in_0)? }
+    if m.in_1 != 0 { sol.Tokens.transfer(token, user_1, vault_1, user, m.in_1)? }
+    if m.out_0 != 0 { sol.Tokens.transfer_signed(token, vault_0, user_0, authority, m.out_0, b"auth", signer)? }
+    if m.out_1 != 0 { sol.Tokens.transfer_signed(token, vault_1, user_1, authority, m.out_1, b"auth", signer)? }
+    0u64
+}
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, sol.Base } {
+        provide { sol.Reads.Live, sol.Writes.Live, sol.Tokens.Live } {
+            try {
+                let c = sol.parse(input)?
+                run(c)?
+            } catch { fault => fault.code() }
+        }
+    }
+}

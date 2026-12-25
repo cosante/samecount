@@ -1,0 +1,14 @@
+Package {
+    name: "bins_native"
+    entry: "bins_native.main"
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../../num" }
+        }
+        Dep {
+            name: "bins"
+            source: .Path { path: "../core" }
+        }
+    ]
+}

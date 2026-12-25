@@ -1,0 +1,150 @@
+namespace venue_stylus
+
+// venue.apply as a Stylus contract: one account, its owner, an agent key and an oracle key.
+// It asks for no right to send value or call anything, so no key can move money through it.
+//
+// Calldata: op (1 byte), six u64 big-endian, and for grant the agent's 20-byte address.
+//   op 100: the first caller becomes the owner; the last 20 bytes name the oracle.
+//   op 101: returns the 28 state words as 8-byte big-endian numbers.
+// A refusal reverts and returns its number (32 bytes); see venue/shared.
+
+const OWNER_SLOT: u64 = 100
+const AGENT_SLOT: u64 = 101
+const ORACLE_SLOT: u64 = 102
+const INIT: u8 = 100u8
+const READ: u8 = 101u8
+
+priv fn slot(k: u64, mut key: [u8]) {
+    for i in 0..32u64 { key[i] = 0u8 }
+    for i in 0..8u64 { key[24 + i] = (k >> (56 - i * 8)).to_u8() }
+}
+
+priv fn load_word(k: u64) -> u64 needs { stylus.Reads } {
+    let key: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot(k, mut key)
+    stylus.Reads.load(key, mut word)
+    let v: u64 = 0
+    for i in 24..32u64 { v = (v << 8) | word[i].to_u64() }
+    v
+}
+
+priv fn store_word(k: u64, v: u64) needs { stylus.Writes } {
+    let key: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot(k, mut key)
+    for i in 0..8u64 { word[24 + i] = (v >> (56 - i * 8)).to_u8() }
+    stylus.Writes.store(key, word)
+}
+
+/// The address kept in slot `k`, left-padded in its word.
+priv fn is_at(k: u64, who: [u8]) -> bool needs { stylus.Reads } {
+    let key: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot(k, mut key)
+    stylus.Reads.load(key, mut word)
+    for i in 0..20u64 { if word[12 + i] != who[i] { return false } }
+    true
+}
+
+priv fn set_at(k: u64, who: [u8]) needs { stylus.Writes } {
+    let key: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot(k, mut key)
+    for i in 0..20u64 { word[12 + i] = who[i] }
+    stylus.Writes.store(key, word)
+}
+
+priv fn refuse(code: u64) needs { stylus.Out } {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 { out[24 + i] = (code >> (56 - i * 8)).to_u8() }
+    stylus.Out.result(out)
+}
+
+pub fn run(len: u64) -> u32 needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Out } {
+    if len < 1 || len > 69 {
+        refuse(venue.BAD_INPUT)
+        return 1u32
+    }
+    let data: [u8; 69] = [0u8; 69]
+    stylus.Env.args(mut data[0..len])
+    let sender: [u8; 20] = [0u8; 20]
+    stylus.Env.caller(mut sender)
+    // Nothing here can send ether back, so none is taken.
+    let paid: [u8; 32] = [0u8; 32]
+    stylus.Env.value(mut paid)
+    for i in 0..32u64 {
+        if paid[i] != 0u8 {
+            refuse(venue.NOT_ALLOWED)
+            return 1u32
+        }
+    }
+    let op: u8 = data[0]
+    let args: [u64; 6] = [0u64; 6]
+    for k in 0..6u64 {
+        let v: u64 = 0
+        for i in 0..8u64 { v = (v << 8) | data[1 + k * 8 + i].to_u64() }
+        args[k] = v
+    }
+    if op == INIT {
+        let zero: [u8; 20] = [0u8; 20]
+        if len != 69 || !is_at(OWNER_SLOT, zero) {
+            refuse(venue.NOT_ALLOWED)
+            return 1u32
+        }
+        set_at(OWNER_SLOT, sender)
+        set_at(ORACLE_SLOT, data[49..69])
+        return 0u32
+    }
+    let state: [u64; 28] = [0u64; 28]
+    for k in 0..venue.WORDS { state[k] = load_word(k) }
+    if op == READ {
+        let out: [u8; 224] = [0u8; 224]
+        for k in 0..venue.WORDS {
+            for i in 0..8u64 { out[k * 8 + i] = (state[k] >> (56 - i * 8)).to_u8() }
+        }
+        stylus.Out.result(out)
+        return 0u32
+    }
+    // The owner's address first: a key that is both is the owner.
+    let who: venue.Who = if is_at(OWNER_SLOT, sender) {
+        .Owner
+    } else if is_at(AGENT_SLOT, sender) {
+        .Agent
+    } else if is_at(ORACLE_SLOT, sender) {
+        .Oracle
+    } else {
+        refuse(venue.NOT_ALLOWED)
+        return 1u32
+    }
+    let before: [u64; 28] = state
+    let code: u64 = venue.apply(mut state, who, op.to_u64(), args, stylus.Env.time())
+    if code != 0 {
+        refuse(code)
+        return 1u32
+    }
+    if op.to_u64() == venue.OP_GRANT {
+        if len != 69 {
+            refuse(venue.BAD_INPUT)
+            return 1u32
+        }
+        set_at(AGENT_SLOT, data[49..69])
+    }
+    if op.to_u64() == venue.OP_REVOKE {
+        let zero: [u8; 20] = [0u8; 20]
+        set_at(AGENT_SLOT, zero)
+    }
+    for k in 0..venue.WORDS { if state[k] != before[k] { store_word(k, state[k]) } }
+    0u32
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { stylus.Base } {
+        provide { stylus.Reads.Live, stylus.Writes.Live, stylus.Env.Live, stylus.Out.Live } {
+            let status: u32 = run(len.to_u64())
+            if status == 0 { stylus.Writes.flush() }
+            status
+        }
+    }
+}

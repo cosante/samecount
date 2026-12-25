@@ -1,0 +1,4 @@
+native: 1,200,000 random cases equal BigInt (4 s)
+stylus: 1,200,000 random cases equal BigInt (3 s)
+sbf: 1,000,000 random cases equal BigInt (34 s)
+statuses seen (0 ok, 1 overflow, 2 underflow, 3 divide by zero): { '0': 2704848, '1': 282142, '2': 209801, '3': 203209 }

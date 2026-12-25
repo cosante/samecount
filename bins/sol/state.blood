@@ -1,0 +1,92 @@
+namespace bins_sol
+
+// Account layouts, in 8-byte words.
+//
+// Pool (1,472 bytes): tag, the 7 parameters, base, count, active, va, vr, ir, last, authority bump,
+// vault X (4 words), vault Y (4 words), then 32 bins of price lo, price hi, x, y, supply.
+// Position (328 bytes): tag, pool (4), owner (4), 32 share counts, one per bin of the window.
+
+pub const POOL_TAG: u64 = 0x314c_4f4f_504e_4942u64
+pub const POSITION_TAG: u64 = 0x3153_4f50_4e49_4252u64
+pub const POOL_LEN: u64 = 1472
+pub const POSITION_LEN: u64 = 328
+
+priv const BINS_AT: u64 = 192
+priv const BIN_LEN: u64 = 40
+const BUMP_AT: u64 = 120
+const VAULT_X_AT: u64 = 128
+const VAULT_Y_AT: u64 = 160
+
+pub fn check_pool(c: sol.Context, a: sol.Account) needs { sol.Reads } fails { sol.Fault } {
+    sol.require_owner(a, c.program)?
+    sol.require_data(a, POOL_LEN)?
+    if sol.Reads.u64(a, 0) != POOL_TAG { fail sol.Fault.WrongAccount }
+}
+
+pub fn load(a: sol.Account, mut pool: bins.Pool) needs { sol.Reads } {
+    for k in 0..bins.WINDOW {
+        let at: u64 = BINS_AT + k * BIN_LEN
+        pool.bins[k] = bins.Bin {
+            price: num.from_u128(sol.Reads.u64(a, at + 8), sol.Reads.u64(a, at)),
+            x: sol.Reads.u64(a, at + 16),
+            y: sol.Reads.u64(a, at + 24),
+            supply: sol.Reads.u64(a, at + 32),
+        }
+    }
+    pool.params = bins.Params {
+        bin_step: sol.Reads.u64(a, 8),
+        base_factor: sol.Reads.u64(a, 16),
+        var_control: sol.Reads.u64(a, 24),
+        filter_period: sol.Reads.u64(a, 32),
+        decay_period: sol.Reads.u64(a, 40),
+        reduction: sol.Reads.u64(a, 48),
+        max_va: sol.Reads.u64(a, 56),
+    }
+    pool.base = sol.Reads.u64(a, 64)
+    pool.count = sol.Reads.u64(a, 72)
+    pool.active = sol.Reads.u64(a, 80)
+    pool.vol = bins.Volatility {
+        va: sol.Reads.u64(a, 88),
+        vr: sol.Reads.u64(a, 96),
+        ir: sol.Reads.u64(a, 104),
+        last: sol.Reads.u64(a, 112),
+    }
+}
+
+/// Writes what an instruction can change: the active bin, the volatility and the reserves.
+pub fn save(a: sol.Account, pool: bins.Pool) needs { sol.Writes } {
+    sol.Writes.set_u64(a, 80, pool.active)
+    sol.Writes.set_u64(a, 88, pool.vol.va)
+    sol.Writes.set_u64(a, 96, pool.vol.vr)
+    sol.Writes.set_u64(a, 104, pool.vol.ir)
+    sol.Writes.set_u64(a, 112, pool.vol.last)
+    for k in 0..bins.WINDOW {
+        let at: u64 = BINS_AT + k * BIN_LEN
+        sol.Writes.set_u64(a, at + 16, pool.bins[k].x)
+        sol.Writes.set_u64(a, at + 24, pool.bins[k].y)
+        sol.Writes.set_u64(a, at + 32, pool.bins[k].supply)
+    }
+}
+
+/// Writes a new pool whole, parameters and prices included.
+pub fn create(a: sol.Account, pool: bins.Pool, bump: u64, vault_x: sol.Key, vault_y: sol.Key) needs { sol.Writes } {
+    sol.Writes.set_u64(a, 0, POOL_TAG)
+    sol.Writes.set_u64(a, 8, pool.params.bin_step)
+    sol.Writes.set_u64(a, 16, pool.params.base_factor)
+    sol.Writes.set_u64(a, 24, pool.params.var_control)
+    sol.Writes.set_u64(a, 32, pool.params.filter_period)
+    sol.Writes.set_u64(a, 40, pool.params.decay_period)
+    sol.Writes.set_u64(a, 48, pool.params.reduction)
+    sol.Writes.set_u64(a, 56, pool.params.max_va)
+    sol.Writes.set_u64(a, 64, pool.base)
+    sol.Writes.set_u64(a, 72, pool.count)
+    sol.Writes.set_u64(a, BUMP_AT, bump)
+    sol.Writes.set_key(a, VAULT_X_AT, vault_x)
+    sol.Writes.set_key(a, VAULT_Y_AT, vault_y)
+    for k in 0..bins.WINDOW {
+        let at: u64 = BINS_AT + k * BIN_LEN
+        sol.Writes.set_u64(a, at, pool.bins[k].price.w[0])
+        sol.Writes.set_u64(a, at + 8, pool.bins[k].price.w[1])
+    }
+    save(a, pool)
+}

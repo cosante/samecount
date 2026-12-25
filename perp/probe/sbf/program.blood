@@ -1,0 +1,26 @@
+namespace probe_sbf
+
+// The differential probe as a Solana program: account 0 holds 224 words of input and takes 40 of
+// output after them.
+pub fn run(c: sol.Context) needs { sol.Reads, sol.Writes } fails { sol.Fault } {
+    let a = c.account(0)?
+    sol.require_writable(a)?
+    sol.require_data(a, 2112)?
+    let d: [u64; 224] = [0u64; 224]
+    for w in 0..probe.IN { d[w] = sol.Reads.u64(a, w * 8) }
+    let out: [u64; 40] = [0u64; 40]
+    probe.eval(d, mut out)
+    for w in 0..probe.OUT { sol.Writes.set_u64(a, 1792 + w * 8, out[w]) }
+}
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, sol.Base } {
+        provide { sol.Reads.Live, sol.Writes.Live } {
+            try {
+                run(sol.parse(input)?)?
+                0u64
+            } catch { fault => fault.code() }
+        }
+    }
+}

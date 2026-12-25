@@ -1,0 +1,25 @@
+namespace probe_sbf
+
+extern service Sys {
+    fn set_return_data(data: [u8]) = "sol_set_return_data";
+}
+
+priv fn byte_at(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+
+/// No accounts; up to 10 records of instruction data, their answers as the return data.
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, Sys } {
+        let len: u64 = std.ffi.Ptr.from_raw<u64>(input + 8).read()
+        let n: u64 = len / num_probe.IN
+        assert n <= 10
+        let record: [u8; 97] = [0u8; 97]
+        let answers: [u8; 330] = [0u8; 330]
+        for i in 0..n {
+            for j in 0..num_probe.IN { record[j] = byte_at(input + 16 + i * num_probe.IN + j) }
+            num_probe.eval(record, mut answers[i * num_probe.OUT..(i + 1) * num_probe.OUT])
+        }
+        Sys.set_return_data(answers[0..n * num_probe.OUT])
+        0u64
+    }
+}

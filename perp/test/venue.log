@@ -1,0 +1,40 @@
+ok stylus: a fill inside the mandate goes through and counts against the day
+ok stylus: the key cannot withdraw, deposit, grant, revoke, set terms or set prices
+ok stylus: a price one unit outside the band is refused on both sides
+ok stylus: a position above the mandate's size is refused, and leaves nothing behind
+ok stylus: the day's limit stops the key, and the next UTC day restores it
+ok stylus: a price older than 60 s cannot be filled against
+ok stylus: a market outside the mandate is refused
+ok stylus: below the floor the key may only reduce
+ok stylus: an expired mandate and a revoked key can do nothing
+ok stylus: terms that would make the bound meaningless are refused
+ok stylus: the owner is held to margin, on withdrawal too
+ok stylus: with a position open the owner cannot withdraw against an old price
+ok stylus: fills smaller than the money's own unit cannot take more than the bound
+ok stylus: a market without margin ratios cannot be filled
+ok stylus: ether sent with a call is refused, not locked in a contract that cannot send it back
+ok solana: a fill inside the mandate goes through and counts against the day
+ok solana: the key cannot withdraw, deposit, grant, revoke, set terms or set prices
+ok solana: a price one unit outside the band is refused on both sides
+ok solana: a position above the mandate's size is refused, and leaves nothing behind
+ok solana: the day's limit stops the key, and the next UTC day restores it
+ok solana: a price older than 60 s cannot be filled against
+ok solana: a market outside the mandate is refused
+ok solana: below the floor the key may only reduce
+ok solana: an expired mandate and a revoked key can do nothing
+ok solana: terms that would make the bound meaningless are refused
+ok solana: the owner is held to margin, on withdrawal too
+ok solana: with a position open the owner cannot withdraw against an old price
+ok solana: fills smaller than the money's own unit cannot take more than the bound
+ok solana: a market without margin ratios cannot be filled
+29 refusal checks passed
+
+thief with the key and the counterparty (daily limit $5,000, band 50 bps)
+stylus, moving price: 86 fills on 30 days; most given in a day $25.13 of a bound of $25.13 (99.9%)
+stylus, fixed price : 60 fills on 22 days; most given in a day $25.13 of a bound of $25.13 (99.9%)
+  lowest equity $9483.68, fixed-price bound $9470.00
+solana, moving price: 70 fills on 25 days; most given in a day $25.13 of a bound of $25.13 (99.9%)
+solana, fixed price : 19 fills on 7 days; most given in a day $25.13 of a bound of $25.13 (99.9%)
+  lowest equity $9825.08, fixed-price bound $9470.00
+
+compute units on Solana: 17028

@@ -1,0 +1,14 @@
+Package {
+    name: "vault_stylus"
+    entry: "vault_stylus.main"
+    ffi: Ffi {
+        symbols: ["user_entrypoint"]
+    }
+    deps: [
+        Dep {
+            name: "stylus"
+            source: .Path { path: "../../stylus" }
+            allow_ffi: true
+        }
+    ]
+}

@@ -1,0 +1,346 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm):
+// instructions/swap.rs (swap_internal, SwapState), instructions/open_position.rs (add_liquidity,
+// modify_position), instructions/decrease_liquidity.rs, instructions/increase_liquidity.rs
+// (calculate_latest_token_fees), states/personal_position.rs.
+// Changed: written in Blood over one word array; no rewards, limit orders, dynamic fee, token-2022
+// transfer fees or observation oracle; positions are slots of the pool and not NFTs; the pool
+// counts what it holds of each token and refuses to pay more.
+//
+// Every operation either returns or fails. On a failure the caller must throw the words away, as a
+// chain does when a transaction is refused: some may already have been written.
+
+pub const MAX_TICK_SPACING: u64 = 16383u64
+
+pub struct Config {
+    pub spacing: u64
+    pub fee_rate: u64
+    pub protocol_rate: u64
+    pub fund_rate: u64
+    pub fee_on: u64
+}
+
+/// Makes a pool at `price` in words that are all zero.
+pub fn create(config: Config, price: num.U256) needs { Store } fails { Fault } {
+    if Store.get(P_MAGIC) != 0 { fail .BadPool }
+    if config.spacing == 0 || config.spacing > MAX_TICK_SPACING || config.fee_on > 2 { fail .BadPool }
+    if config.fee_rate >= FEE_DENOMINATOR || config.protocol_rate > FEE_DENOMINATOR || config.fund_rate > FEE_DENOMINATOR - config.protocol_rate { fail .BadPool }
+    let tick: i64 = tick_at_sqrt_price(price)?
+    Store.set(P_MAGIC, MAGIC)
+    Store.set(P_SPACING, config.spacing)
+    Store.set(P_FEE_RATE, config.fee_rate)
+    Store.set(P_PROTOCOL_RATE, config.protocol_rate)
+    Store.set(P_FUND_RATE, config.fund_rate)
+    Store.set(P_FEE_ON, config.fee_on)
+    set_u128(P_PRICE, price)
+    Store.set(P_TICK, pack_tick(tick))
+}
+
+priv fn check_pool() needs { Store } fails { Fault } {
+    if Store.get(P_MAGIC) != MAGIC { fail .BadPool }
+}
+
+pub fn check_ticks(lower: i64, upper: i64, spacing: u64) fails { Fault } {
+    if lower < MIN_TICK || upper > MAX_TICK || lower >= upper { fail .BadTicks }
+    // Unsigned remainders: Solana has no signed 64-bit modulo.
+    if distance(lower) % spacing != 0 || distance(upper) % spacing != 0 { fail .BadTicks }
+}
+
+priv fn distance(tick: i64) -> u64 { if tick < 0 { (0 - tick).to_u64() } else { tick.to_u64() } }
+
+/// `lp` words of a position slot.
+pub fn position_at(slot: u64) -> u64 fails { Fault } {
+    if slot >= MAX_POSITIONS { fail .NoPosition }
+    POSITIONS_AT + slot * POSITION_WORDS
+}
+
+@derive(Copy)
+pub struct Change {
+    pub amounts: Amounts
+    pub inside: Growth
+}
+
+/// Raydium's modify_position: moves liquidity in or out of [lower, upper].
+priv fn modify(lower_index: i64, upper_index: i64, delta: num.U256, removing: bool) -> Change needs { Store } fails { Fault } {
+    let tick: i64 = unpack_tick(Store.get(P_TICK))
+    let growth_0: num.U256 = get_u128(P_GROWTH_0)
+    let growth_1: num.U256 = get_u128(P_GROWTH_1)
+    let lower: Tick = find_tick(lower_index)
+    let upper: Tick = find_tick(upper_index)
+    let moving: bool = !num.is_zero(delta)
+    let flipped_lower: bool = false
+    let flipped_upper: bool = false
+    if moving {
+        flipped_lower = update_tick(mut lower, tick, delta, removing, growth_0, growth_1, false)?
+        flipped_upper = update_tick(mut upper, tick, delta, removing, growth_0, growth_1, true)?
+    }
+    let inside: Growth = growth_inside(lower, upper, tick, growth_0, growth_1)
+    if removing {
+        if flipped_lower { lower = empty_tick(lower_index) }
+        if flipped_upper { upper = empty_tick(upper_index) }
+    }
+    let amounts: Amounts = Amounts { amount_0: 0u64, amount_1: 0u64 }
+    if moving {
+        save_tick(lower)?
+        save_tick(upper)?
+        amounts = delta_amounts(tick, get_u128(P_PRICE), lower_index, upper_index, delta, removing)?
+        if tick >= lower_index && tick < upper_index {
+            set_u128(P_LIQUIDITY, add_delta(get_u128(P_LIQUIDITY), delta, removing)?)
+        }
+    }
+    Change { amounts, inside }
+}
+
+/// Fees earned since the position was last looked at, added to what it was owed.
+pub fn latest_fees(owed: u64, inside_before: num.U256, inside_now: num.U256, liquidity: num.U256) -> u64 fails { Fault } {
+    let q: num.U256 = muldiv(wrap_sub(inside_now, inside_before), liquidity, Q64)?
+    if !fits_u128(q) { fail .Overflow }
+    // Raydium's to_underflow_u64: a value that does not fit counts as nothing.
+    let earned: u64 = if num.lt(q, MAX_U64) { q.w[0] } else { 0u64 }
+    plus(owed, earned)?
+}
+
+priv fn settle_position(at: u64, inside: Growth, liquidity: num.U256) needs { Store } fails { Fault } {
+    let before: num.U256 = get_u128(at + Q_LIQUIDITY)
+    Store.set(at + Q_OWED_0, latest_fees(Store.get(at + Q_OWED_0), get_u128(at + Q_INSIDE_0), inside.g0, before)?)
+    Store.set(at + Q_OWED_1, latest_fees(Store.get(at + Q_OWED_1), get_u128(at + Q_INSIDE_1), inside.g1, before)?)
+    set_u128(at + Q_INSIDE_0, inside.g0)
+    set_u128(at + Q_INSIDE_1, inside.g1)
+    set_u128(at + Q_LIQUIDITY, liquidity)
+}
+
+/// Whether the slot holds nothing: it can be opened again.
+pub fn position_free(at: u64) -> bool needs { Store } {
+    num.is_zero(get_u128(at + Q_LIQUIDITY)) && Store.get(at + Q_OWED_0) == 0 && Store.get(at + Q_OWED_1) == 0
+}
+
+priv fn pay_in(word: u64, amount: u64) needs { Store } fails { Fault } {
+    Store.set(word, plus(Store.get(word), amount)?)
+}
+
+priv fn pay_out(word: u64, amount: u64) needs { Store } fails { Fault } {
+    let held: u64 = Store.get(word)
+    if amount > held { fail .VaultShort }
+    Store.set(word, held - amount)
+}
+
+/// Adds liquidity to the position in `slot`. Returns what the owner must pay in, rounded up.
+pub fn increase(slot: u64, liquidity: num.U256, max_0: u64, max_1: u64) -> Amounts needs { Store } fails { Fault } {
+    check_pool()?
+    let at: u64 = position_at(slot)?
+    if num.is_zero(liquidity) { fail .ZeroLiquidity }
+    if !fits_u128(liquidity) || liquidity.w[1] >> 63 != 0 { fail .Overflow }
+    let lower: i64 = unpack_tick(Store.get(at + Q_LOWER))
+    let upper: i64 = unpack_tick(Store.get(at + Q_UPPER))
+    check_ticks(lower, upper, Store.get(P_SPACING))?
+    let change: Change = modify(lower, upper, liquidity, false)?
+    let amounts: Amounts = change.amounts
+    if amounts.amount_0 == 0 && amounts.amount_1 == 0 { fail .BothZero }
+    if amounts.amount_0 > max_0 || amounts.amount_1 > max_1 { fail .Slippage }
+    let total: num.U256 = to_u128(sum(get_u128(at + Q_LIQUIDITY), liquidity)?)?
+    settle_position(at, change.inside, total)?
+    pay_in(P_VAULT_0, amounts.amount_0)?
+    pay_in(P_VAULT_1, amounts.amount_1)?
+    amounts
+}
+
+/// Opens a position in a free slot and adds its first liquidity.
+pub fn open(slot: u64, owner: [u64; 4], lower: i64, upper: i64, liquidity: num.U256, max_0: u64, max_1: u64) -> Amounts needs { Store } fails { Fault } {
+    check_pool()?
+    let at: u64 = position_at(slot)?
+    if !position_free(at) { fail .SlotTaken }
+    check_ticks(lower, upper, Store.get(P_SPACING))?
+    for i in 0..4u64 { Store.set(at + Q_OWNER + i, owner[i]) }
+    Store.set(at + Q_LOWER, pack_tick(lower))
+    Store.set(at + Q_UPPER, pack_tick(upper))
+    set_u128(at + Q_INSIDE_0, num.ZERO)
+    set_u128(at + Q_INSIDE_1, num.ZERO)
+    increase(slot, liquidity, max_0, max_1)?
+}
+
+pub fn position_owner(slot: u64) -> [u64; 4] needs { Store } fails { Fault } {
+    let at: u64 = position_at(slot)?
+    [Store.get(at), Store.get(at + 1), Store.get(at + 2), Store.get(at + 3)]
+}
+
+@derive(Copy)
+pub struct Payout {
+    /// The liquidity's own tokens, rounded down.
+    pub principal: Amounts
+    pub fees: Amounts
+}
+
+/// Takes liquidity out and pays the fees owed. With `liquidity` zero it only collects.
+pub fn decrease(slot: u64, liquidity: num.U256, min_0: u64, min_1: u64) -> Payout needs { Store } fails { Fault } {
+    check_pool()?
+    let at: u64 = position_at(slot)?
+    let held: num.U256 = get_u128(at + Q_LIQUIDITY)
+    if !fits_u128(liquidity) || num.lt(held, liquidity) { fail .NotEnoughLiquidity }
+    let lower: i64 = unpack_tick(Store.get(at + Q_LOWER))
+    let upper: i64 = unpack_tick(Store.get(at + Q_UPPER))
+    check_ticks(lower, upper, Store.get(P_SPACING))?
+    let change: Change = modify(lower, upper, liquidity, true)?
+    settle_position(at, change.inside, diff(held, liquidity)?)?
+    let fees: Amounts = Amounts { amount_0: Store.get(at + Q_OWED_0), amount_1: Store.get(at + Q_OWED_1) }
+    Store.set(at + Q_OWED_0, 0u64)
+    Store.set(at + Q_OWED_1, 0u64)
+    let principal: Amounts = change.amounts
+    if !num.is_zero(liquidity) && (principal.amount_0 < min_0 || principal.amount_1 < min_1) { fail .Slippage }
+    pay_out(P_VAULT_0, plus(principal.amount_0, fees.amount_0)?)?
+    pay_out(P_VAULT_1, plus(principal.amount_1, fees.amount_1)?)?
+    Payout { principal, fees }
+}
+
+@derive(Copy)
+pub struct Swapped {
+    /// Token 0 and token 1 that moved: one into the pool and one out, by the direction.
+    pub amount_0: u64
+    pub amount_1: u64
+    pub fee: u64
+    pub price: num.U256
+    pub liquidity: num.U256
+    pub tick: i64
+}
+
+priv struct SwapState {
+    remaining: u64
+    calculated: u64
+    price: num.U256
+    tick: i64
+    growth: num.U256
+    lp_fee: u64
+    protocol_fee: u64
+    fund_fee: u64
+    liquidity: num.U256
+}
+
+/// Raydium's apply_swap_amounts and spilt_fees.
+priv fn apply(mut s: SwapState, step: Step, base_input: bool, fee_on_input: bool, protocol_rate: u64, fund_rate: u64) fails { Fault } {
+    let consumed: u64 = if fee_on_input { plus(step.amount_in, step.fee)? } else { step.amount_in }
+    if base_input {
+        s.remaining = minus(s.remaining, consumed)?
+        s.calculated = plus(s.calculated, step.amount_out)?
+    } else {
+        s.remaining = minus(s.remaining, step.amount_out)?
+        s.calculated = plus(s.calculated, consumed)?
+    }
+    let protocol: u64 = part(step.fee, protocol_rate, FEE_DENOMINATOR)?
+    let fund: u64 = part(step.fee, fund_rate, FEE_DENOMINATOR)?
+    s.protocol_fee = plus(s.protocol_fee, protocol)?
+    s.fund_fee = plus(s.fund_fee, fund)?
+    let rest: u64 = minus(minus(step.fee, protocol)?, fund)?
+    if !num.is_zero(s.liquidity) {
+        let per_unit: num.U256 = over(shl64(num.from_u64(rest)), s.liquidity)?
+        s.growth = wrap_add(s.growth, per_unit)
+        s.lp_fee = plus(s.lp_fee, rest)?
+    } else {
+        s.protocol_fee = plus(s.protocol_fee, rest)?
+    }
+}
+
+/// Swaps `amount` of the input (`base_input`) or of the output, no further than `limit` (zero for
+/// no limit of one's own).
+pub fn swap(amount: u64, limit: num.U256, zero_for_one: bool, base_input: bool) -> Swapped needs { Store } fails { Fault } {
+    check_pool()?
+    if amount == 0 { fail .ZeroAmount }
+    let start: num.U256 = get_u128(P_PRICE)
+    let bound: num.U256 = if !num.is_zero(limit) {
+        limit
+    } else if zero_for_one {
+        sum(MIN_SQRT_PRICE, num.ONE)?
+    } else {
+        diff(MAX_SQRT_PRICE, num.ONE)?
+    }
+    if zero_for_one {
+        if !num.lt(bound, start) || !num.lt(MIN_SQRT_PRICE, bound) { fail .PriceLimit }
+    } else {
+        if !num.lt(start, bound) || !num.lt(bound, MAX_SQRT_PRICE) { fail .PriceLimit }
+    }
+
+    let fee_on: u64 = Store.get(P_FEE_ON)
+    let fee_on_input: bool = if fee_on == 1 { zero_for_one } else if fee_on == 2 { !zero_for_one } else { true }
+    let fee_on_0: bool = if fee_on == 1 { true } else if fee_on == 2 { false } else { zero_for_one }
+    let fee_rate: u64 = Store.get(P_FEE_RATE)
+    let protocol_rate: u64 = Store.get(P_PROTOCOL_RATE)
+    let fund_rate: u64 = Store.get(P_FUND_RATE)
+    let s: SwapState = SwapState {
+        remaining: amount,
+        calculated: 0u64,
+        price: start,
+        tick: unpack_tick(Store.get(P_TICK)),
+        growth: get_u128(if fee_on_0 { P_GROWTH_0 } else { P_GROWTH_1 }),
+        lp_fee: 0u64,
+        protocol_fee: 0u64,
+        fund_fee: 0u64,
+        liquidity: get_u128(P_LIQUIDITY),
+    }
+
+    while s.remaining != 0 && s.price != bound {
+        // The next initialised tick: at or below the current one going down, above it going up.
+        let after: u64 = lower_bound(s.tick + 1)
+        if zero_for_one {
+            if after == 0 { fail .NotEnoughLiquidity }
+        } else if after >= Store.get(P_TICKS) {
+            fail .NotEnoughLiquidity
+        }
+        let next: Tick = read_tick(if zero_for_one { after - 1 } else { after })
+        let next_price: num.U256 = sqrt_price_at_tick(next.index)?
+        let past: bool = if zero_for_one { num.lt(next_price, bound) } else { num.lt(bound, next_price) }
+        let target: num.U256 = if past { bound } else { next_price }
+        if zero_for_one {
+            if s.tick < next.index || num.lt(s.price, next_price) || num.lt(s.price, target) { fail .PriceRange }
+        } else {
+            if next.index <= s.tick || num.lt(next_price, s.price) || num.lt(target, s.price) { fail .PriceRange }
+        }
+
+        let liquidity_next: num.U256 = s.liquidity
+        loop {
+            let step: Step = Step { price: target, amount_in: 0u64, amount_out: 0u64, fee: 0u64 }
+            if s.price != target {
+                step = compute_swap(s.price, target, s.liquidity, s.remaining, fee_rate, base_input, zero_for_one, fee_on_input)?
+                apply(mut s, step, base_input, fee_on_input, protocol_rate, fund_rate)?
+            }
+            if next_price == step.price {
+                // Cross the tick.
+                let other: num.U256 = get_u128(if fee_on_0 { P_GROWTH_1 } else { P_GROWTH_0 })
+                let global_0: num.U256 = if fee_on_0 { s.growth } else { other }
+                let global_1: num.U256 = if fee_on_0 { other } else { s.growth }
+                let crossed: Tick = find_tick(next.index)
+                crossed.outside_0 = wrap_sub(global_0, crossed.outside_0)
+                crossed.outside_1 = wrap_sub(global_1, crossed.outside_1)
+                save_tick(crossed)?
+                let removing: bool = crossed.net_negative != zero_for_one
+                if !num.is_zero(crossed.net) {
+                    liquidity_next = add_delta(s.liquidity, crossed.net, removing)?
+                }
+                s.tick = if zero_for_one { next.index - 1 } else { next.index }
+            } else if s.price != step.price {
+                s.tick = tick_at_sqrt_price(step.price)?
+            }
+            s.price = step.price
+            if s.remaining == 0 || s.price == target { break }
+        }
+        s.liquidity = liquidity_next
+    }
+
+    let consumed: u64 = minus(amount, s.remaining)?
+    let amount_0: u64 = if zero_for_one == base_input { consumed } else { s.calculated }
+    let amount_1: u64 = if zero_for_one == base_input { s.calculated } else { consumed }
+    let fee: u64 = plus(plus(s.lp_fee, s.protocol_fee)?, s.fund_fee)?
+
+    Store.set(P_TICK, pack_tick(s.tick))
+    set_u128(P_PRICE, s.price)
+    set_u128(P_LIQUIDITY, s.liquidity)
+    if s.lp_fee > 0 { set_u128(if fee_on_0 { P_GROWTH_0 } else { P_GROWTH_1 }, s.growth) }
+    pay_in(if fee_on_0 { P_PROTOCOL_0 } else { P_PROTOCOL_1 }, s.protocol_fee)?
+    pay_in(if fee_on_0 { P_FUND_0 } else { P_FUND_1 }, s.fund_fee)?
+    if zero_for_one {
+        pay_in(P_VAULT_0, amount_0)?
+        pay_out(P_VAULT_1, amount_1)?
+    } else {
+        pay_in(P_VAULT_1, amount_1)?
+        pay_out(P_VAULT_0, amount_0)?
+    }
+    Swapped { amount_0, amount_1, fee, price: s.price, liquidity: s.liquidity, tick: s.tick }
+}

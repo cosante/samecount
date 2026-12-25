@@ -1,0 +1,258 @@
+namespace maker
+
+// The decision: price in, quotes out, and the risk officer above it. Nothing in this file has a
+// `needs` row, so the compiler refuses a clock, a file, the network or a random number here. That is
+// why a log of observations replays into the same decisions byte for byte.
+//
+// Quoting models, distances in pips (millionths of the price), inventory q in lots:
+//   fixed  the baseline: a constant half spread, no inventory skew.
+//   AS     Avellaneda and Stoikov, "High-frequency trading in a limit order book", Quantitative
+//          Finance 8(3), 2008: reservation price -q*g*var*tau, half spread g*var*tau/2 + ln(1+g/k)/g.
+//   GLFT   Gueant, Lehalle, Fernandez-Tapia, "Dealing with the inventory risk", Mathematics and
+//          Financial Economics 7, 2013: the closed-form approximation far from the horizon, with fill
+//          intensity A*exp(-k*distance).
+//   floor  GLFT with a half spread never under `floor` standard deviations of the price move during
+//          our latency: a rule of ours against being picked off, motivated by the loss-versus-rebalancing
+//          result of Milionis, Moallemi, Roughgarden and Zhang (2022). It is not their formula.
+//   passive one wide range with all the capital, moved only when the price leaves it.
+
+pub const FIXED: u64 = 0
+pub const AS: u64 = 1
+pub const GLFT: u64 = 2
+pub const FLOOR: u64 = 3
+pub const PASSIVE: u64 = 4
+
+pub const OK: u64 = 0
+pub const WARMUP: u64 = 1
+pub const STALE: u64 = 2
+pub const WIDE: u64 = 3
+pub const CLOCK: u64 = 4
+pub const VOL: u64 = 5
+pub const LOSS: u64 = 6
+
+pub const CONFIG_WORDS: u64 = 17
+
+@derive(Copy)
+pub struct Config {
+    pub strategy: u64
+    pub g: u64           // risk aversion gamma per pip, scaled by 1e9
+    pub kinv: u64        // 1/k in pips
+    pub a_e6: u64        // fill intensity A per second, scaled by 1e6
+    pub tau: u64         // AS horizon, seconds
+    pub half: u64        // fixed: half spread in pips
+    pub width: u64       // width of each quoted range, pips
+    pub lot: u64         // size of one side, micro-USDC
+    pub q_max: u64       // inventory bound in lots
+    pub requote: u64     // move the ranges only when a price moved this many pips
+    pub floor_milli: u64
+    pub latency: u64     // steps our orders take; used by `floor` and by the simulator
+    pub max_age: u64     // seconds a venue price stays fresh
+    pub max_spread: u64  // venues further apart than this (pips): stop
+    pub max_vol: u64     // one-second standard deviation above this (pips): stop
+    pub max_loss: u64    // micro-USDC behind holding, or below the best point: stop for good
+    pub cooldown: u64    // seconds without quotes after a gap in time
+}
+
+pub fn words(c: Config) -> [u64; 17] {
+    [c.strategy, c.g, c.kinv, c.a_e6, c.tau, c.half, c.width, c.lot, c.q_max, c.requote, c.floor_milli,
+     c.latency, c.max_age, c.max_spread, c.max_vol, c.max_loss, c.cooldown]
+}
+
+pub fn config_of(w: [u64; 17]) -> Config {
+    Config { strategy: w[0], g: w[1], kinv: w[2], a_e6: w[3], tau: w[4], half: w[5], width: w[6], lot: w[7],
+             q_max: w[8], requote: w[9], floor_milli: w[10], latency: w[11], max_age: w[12], max_spread: w[13],
+             max_vol: w[14], max_loss: w[15], cooldown: w[16] }
+}
+
+/// What the bot knows at one step: the venues' tick and its own balances. All of it is logged.
+@derive(Copy)
+pub struct Obs {
+    pub tick: Tick
+    pub sol: u64         // lamports, resting in ranges or not, fees included
+    pub usdc: u64        // micro-USDC
+    pub hold_sol: u64    // what it started with: the yardstick for losses
+    pub hold_usdc: u64
+}
+
+/// Two ranges. Prices in micro-USDC per SOL; a size of 0 means that side is not quoted.
+@derive(Copy, Eq, Hash)
+pub struct Quote {
+    pub bid_lo: u64
+    pub bid_hi: u64
+    pub bid_usdc: u64
+    pub ask_lo: u64
+    pub ask_hi: u64
+    pub ask_sol: u64
+}
+
+pub const NO_QUOTE: Quote = Quote { bid_lo: 0u64, bid_hi: 0u64, bid_usdc: 0u64, ask_lo: 0u64, ask_hi: 0u64, ask_sol: 0u64 }
+
+@derive(Copy)
+pub struct Decision {
+    pub reason: u64      // OK, or why nothing is quoted
+    pub send: bool       // true when the chain must be told: new ranges, or pull them
+    pub quote: Quote     // the ranges standing after this decision
+}
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub venues: Venues
+    pub last_price: u64
+    pub last_t: u64
+    pub var_256: u64     // one-second variance in pips^2, times 256
+    pub samples: u64
+    pub quiet_until: u64
+    pub stopped: u64     // LOSS or CLOCK once tripped for good, else OK
+    pub best: i64        // highest result against holding, micro-USDC
+    pub quote: Quote
+    pub q_quoted: i64    // inventory (milli-lots) when the ranges were set
+}
+
+pub fn start() -> State {
+    State { venues: NO_VENUES, last_price: 0, last_t: 0, var_256: 0, samples: 0, quiet_until: 0, stopped: OK,
+            best: 0, quote: NO_QUOTE, q_quoted: 0 }
+}
+
+pub fn value(sol: u64, usdc: u64, price: u64) -> u64 { scale(sol, price, E9) + usdc }
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The risk officer. Every reason it can give stops all quoting.
+priv fn officer(cfg: Config, mut s: State, obs: Obs, fair: Fair) -> u64 {
+    let t: u64 = obs.tick.t
+    if s.last_t != 0 {
+        if t <= s.last_t {
+            s.stopped = CLOCK
+        } else if t != s.last_t + 1 {
+            s.quiet_until = t + cfg.cooldown
+        }
+    }
+    // a price the officer would not quote on must not move the variance, the best point or the
+    // permanent stop either: one venue printing alone could end the day
+    let trusted: bool = fair.fresh >= 2 && fair.spread <= cfg.max_spread
+    if trusted && s.last_price != 0 && t > s.last_t {
+        let move_pips: u64 = apart(fair.price, s.last_price) * 1_000_000 / s.last_price
+        let square: u64 = if move_pips > 100_000 { 10_000_000_000u64 } else { move_pips * move_pips }
+        // exponential average with weight 1/64
+        s.var_256 = s.var_256 - s.var_256 / 64 + square * 4
+        s.samples += 1
+    }
+    s.last_t = t
+    if trusted {
+        s.last_price = fair.price
+        let ahead: i64 = value(obs.sol, obs.usdc, fair.price).to_i64()
+            - value(obs.hold_sol, obs.hold_usdc, fair.price).to_i64()
+        if ahead > s.best { s.best = ahead }
+        if s.best - ahead > cfg.max_loss.to_i64() { s.stopped = LOSS }
+    }
+    if s.stopped != OK { return s.stopped }
+    if fair.fresh < 2 { return STALE }
+    if t < s.quiet_until { return CLOCK }
+    if fair.spread > cfg.max_spread { return WIDE }
+    if s.var_256 / 256 > cfg.max_vol * cfg.max_vol { return VOL }
+    if s.samples < 60 { return WARMUP }
+    OK
+}
+
+/// Distances of the two sides from the fair price in pips; below zero means through it.
+@derive(Copy)
+pub struct Spread {
+    pub bid: i64
+    pub ask: i64
+}
+
+/// `ln(1 + g/k) / g` in pips.
+priv fn base_half(cfg: Config) -> i64 {
+    if cfg.g == 0 { return cfg.kinv.to_i64() }
+    (ln_e9(E9 + cfg.g * cfg.kinv) / cfg.g).to_i64()
+}
+
+/// GLFT's `sqrt(var*g/(2kA) * (1+g/k)^(1+k/g))`.
+priv fn glft_slope(cfg: Config, var: u64) -> u64 {
+    let x: u64 = cfg.g * cfg.kinv    // g/k at scale 1e9
+    if x == 0 || cfg.a_e6 == 0 { return 0u64 }
+    // (1 + 1/x) * ln(1 + x)
+    let exponent = num.mul_div_down(num.from_u64(ln_e9(E9 + x)), num.from_u64(x + E9), num.from_u64(x)) ?? num.ZERO
+    let power: u64 = exp_e9(num.to_u64(exponent) ?? 0u64)
+    let top = num.mul(num.from_u64(var), num.from_u64(x)) ?? num.ZERO
+    // 2 * a * 1e12 passes 64 bits from about nine fills a second
+    let below = num.mul(num.from_u64(2 * cfg.a_e6), num.from_u64(1_000_000_000_000u64)) ?? num.ZERO
+    let square = num.mul_div_down(top, num.from_u64(power), below) ?? num.ZERO
+    isqrt(num.to_u64(square) ?? 1_000_000_000_000u64)
+}
+
+pub fn spread_of(cfg: Config, var: u64, q_milli: i64) -> Spread {
+    let out: Spread = match cfg.strategy {
+        AS => {
+            let risk: u64 = cfg.g * var / 1000 * cfg.tau / 1000    // g*var*tau in thousandths of a pip
+            let skew: i64 = q_milli * risk.to_i64() / 1_000_000
+            let half: i64 = (risk / 2000).to_i64() + base_half(cfg)
+            Spread { bid: half + skew, ask: half - skew }
+        }
+        GLFT | FLOOR => {
+            let c: i64 = base_half(cfg)
+            let s: i64 = glft_slope(cfg, var).to_i64()
+            Spread { bid: c + s * (2 * q_milli + 1000) / 2000, ask: c - s * (2 * q_milli - 1000) / 2000 }
+        }
+        _ => Spread { bid: cfg.half.to_i64(), ask: cfg.half.to_i64() }
+    }
+    if cfg.strategy != FLOOR { return out }
+    let least: i64 = (cfg.floor_milli * isqrt(var * (cfg.latency + 1)) / 1000).to_i64()
+    Spread { bid: if out.bid < least { least } else { out.bid }, ask: if out.ask < least { least } else { out.ask } }
+}
+
+/// `price` moved by `pips`, which is held within one part in ten.
+priv fn shifted(price: u64, pips: i64) -> u64 {
+    let p: i64 = if pips > 100_000 { 100_000i64 } else if pips < -100_000 { -100_000i64 } else { pips }
+    (price.to_i64() * (1_000_000 + p) / 1_000_000).to_u64()
+}
+
+priv fn moved(a: u64, b: u64, price: u64) -> u64 { apart(a, b) * 1_000_000 / price }
+
+priv fn passive(cfg: Config, mut s: State, obs: Obs, price: u64) -> Decision {
+    let inside: bool = price > s.quote.bid_lo && price < s.quote.ask_hi
+    if inside { return Decision { reason: OK, send: false, quote: s.quote } }
+    let next: Quote = Quote { bid_lo: shifted(price, -50_000i64), bid_hi: price, bid_usdc: obs.usdc,
+                              ask_lo: price, ask_hi: shifted(price, 50_000i64), ask_sol: obs.sol }
+    s.quote = next
+    Decision { reason: OK, send: true, quote: next }
+}
+
+/// One step: observation in, decision out. Pure. The contract is checked on every call: whatever the
+/// officer refuses, nothing is quoted.
+pub fn decide(cfg: Config, mut s: State, obs: Obs) -> Decision
+    ensures { d => d.reason == OK || d.quote == NO_QUOTE }
+{
+    let fair: Fair = observe(mut s.venues, obs.tick, cfg.max_age)
+    let reason: u64 = officer(cfg, mut s, obs, fair)
+    if reason != OK {
+        let send: bool = s.quote != NO_QUOTE
+        s.quote = NO_QUOTE
+        return Decision { reason, send, quote: NO_QUOTE }
+    }
+    let price: u64 = fair.price
+    if cfg.strategy == PASSIVE { return passive(cfg, mut s, obs, price) }
+
+    let equity: u64 = value(obs.sol, obs.usdc, price)
+    let q: i64 = (scale(obs.sol, price, E9).to_i64() - (equity / 2).to_i64()) * 1000 / cfg.lot.to_i64()
+    let away: Spread = spread_of(cfg, s.var_256 / 256, q)
+    let width: u64 = price * cfg.width / 1_000_000
+    let bid_hi: u64 = shifted(price, -away.bid)
+    let ask_lo: u64 = shifted(price, away.ask)
+    let bound: i64 = cfg.q_max.to_i64() * 1000
+    let lot_sol: u64 = cfg.lot * E9 / price
+    let bid_usdc: u64 = if q >= bound { 0u64 } else if obs.usdc < cfg.lot { obs.usdc } else { cfg.lot }
+    let ask_sol: u64 = if q <= -bound { 0u64 } else if obs.sol < lot_sol { obs.sol } else { lot_sol }
+    let next: Quote = Quote { bid_lo: bid_hi - width, bid_hi, bid_usdc, ask_lo, ask_hi: ask_lo + width, ask_sol }
+
+    let cur: Quote = s.quote
+    let drift: i64 = if q > s.q_quoted { q - s.q_quoted } else { s.q_quoted - q }
+    let same_sides: bool = (cur.bid_usdc == 0) == (bid_usdc == 0) && (cur.ask_sol == 0) == (ask_sol == 0)
+    if cur != NO_QUOTE && same_sides && drift < 500
+        && moved(cur.bid_hi, next.bid_hi, price) < cfg.requote && moved(cur.ask_lo, next.ask_lo, price) < cfg.requote {
+        return Decision { reason: OK, send: false, quote: cur }
+    }
+    s.quote = next
+    s.q_quoted = q
+    Decision { reason: OK, send: true, quote: next }
+}

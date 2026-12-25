@@ -1,0 +1,57 @@
+namespace bins
+
+// Fees, all in units of 1e-9. Source: Meteora docs, "DLMM Formulas", sections "Total Trading Fee",
+// "Base Fee", "Variable Fee" and "Fee Amounts"; the same model as LB section 4.3 (base fee B * s,
+// variable fee A * (va * s)^2, volatility accumulator with filter and decay periods).
+
+pub const FEE_ONE: u64 = 1_000_000_000u64
+pub const MAX_FEE: u64 = 100_000_000u64
+/// One bin of distance in the volatility accumulator.
+pub const VA_PER_BIN: u64 = 10_000u64
+
+/// base_factor * bin_step * 10 (the power factor of the document is not used: it is 0).
+pub fn base_rate(p: Params) -> u64 { p.base_factor * p.bin_step * 10 }
+
+/// ceil(var_control * (va * bin_step)^2 / 1e11).
+pub fn variable_rate(p: Params, va: u64) -> u64 fails { Fault, num.MathError } {
+    if p.var_control == 0 { return 0u64 }
+    let v: num.U256 = num.from_u64(va * p.bin_step)
+    let square: num.U256 = num.mul(v, v)?
+    let rate: num.U256 = num.mul_div_up(square, num.from_u64(p.var_control), num.from_u64(100_000_000_000u64))?
+    if num.lt(num.from_u64(MAX_FEE), rate) { MAX_FEE } else { rate.w[0] }
+}
+
+pub fn total_rate(p: Params, va: u64) -> u64 fails { Fault, num.MathError } {
+    let rate: u64 = base_rate(p) + variable_rate(p, va)?
+    if rate > MAX_FEE { MAX_FEE } else { rate }
+}
+
+/// Before the first bin of a transaction (Meteora "Variable Fee", time table; LB eq. 4.12 and 4.13):
+/// inside the filter period nothing moves; after it the reference bin becomes the active one and the
+/// reference volatility is the accumulator times the reduction factor, or 0 after the decay period.
+pub fn refresh(mut v: Volatility, p: Params, active: u64, now: u64) {
+    let elapsed: u64 = if now > v.last { now - v.last } else { 0u64 }
+    if elapsed >= p.filter_period {
+        v.ir = active
+        v.vr = if elapsed < p.decay_period { v.va * p.reduction / 10000 } else { 0u64 }
+    }
+    if now > v.last { v.last = now }
+}
+
+/// va = min(vr + |ir - id| * 10_000, max_va), at every bin a swap reaches (LB eq. 4.11).
+pub fn accumulate(mut v: Volatility, p: Params, id: u64) {
+    let distance: u64 = if id > v.ir { id - v.ir } else { v.ir - id }
+    // A window is 32 bins and ir lies inside it, so the product is small.
+    let va: u64 = v.vr + distance * VA_PER_BIN
+    v.va = if va > p.max_va { p.max_va } else { va }
+}
+
+/// The fee inside an amount that includes it: ceil(amount * rate / 1e9).
+pub fn fee_inside(amount: u64, rate: u64) -> u64 fails { Fault, num.MathError } {
+    num.to_u64(num.mul_div_up(num.from_u64(amount), num.from_u64(rate), num.from_u64(FEE_ONE))?)?
+}
+
+/// The fee to put on top of an amount without it: ceil(amount * rate / (1e9 - rate)).
+pub fn fee_on_top(amount: u64, rate: u64) -> num.U256 fails { num.MathError } {
+    num.mul_div_up(num.from_u64(amount), num.from_u64(rate), num.from_u64(FEE_ONE - rate))?
+}

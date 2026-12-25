@@ -1,0 +1,23 @@
+namespace probe_stylus
+
+extern service Vm {
+    fn read_args(@ptr mut dest: [u8]) = "vm_hooks__read_args";
+    fn write_result(data: [u8]) = "vm_hooks__write_result";
+}
+
+/// Up to 64 records of calldata, their answers as the result.
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { Vm } {
+        let n: u64 = len.to_u64() / num_probe.IN
+        assert n <= 64
+        let data: [u8; 6208] = [0u8; 6208]
+        let answers: [u8; 2112] = [0u8; 2112]
+        Vm.read_args(mut data[0..len.to_u64()])
+        for i in 0..n {
+            num_probe.eval(data[i * num_probe.IN..(i + 1) * num_probe.IN], mut answers[i * num_probe.OUT..(i + 1) * num_probe.OUT])
+        }
+        Vm.write_result(answers[0..n * num_probe.OUT])
+        0u32
+    }
+}

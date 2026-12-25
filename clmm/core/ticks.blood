@@ -1,0 +1,163 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm),
+// programs/amm/src/states/tick_array.rs: TickState::update, cross, get_fee_growth_inside.
+// Changed: Raydium keeps ticks in arrays of 60 found through a bitmap; here they are one sorted
+// list of the initialised ticks, which finds the same next tick. No rewards, no limit orders.
+
+@derive(Copy)
+pub struct Tick {
+    pub index: i64
+    pub gross: num.U256
+    /// Liquidity to add when the price crosses this tick going up: magnitude and sign (an i128).
+    pub net: num.U256
+    pub net_negative: bool
+    pub outside_0: num.U256
+    pub outside_1: num.U256
+}
+
+pub fn empty_tick(index: i64) -> Tick {
+    Tick { index, gross: num.ZERO, net: num.ZERO, net_negative: false, outside_0: num.ZERO, outside_1: num.ZERO }
+}
+
+pub fn read_tick(slot: u64) -> Tick needs { Store } {
+    let at: u64 = TICKS_AT + slot * TICK_WORDS
+    Tick {
+        index: unpack_tick(Store.get(at + T_INDEX)),
+        gross: get_u128(at + T_GROSS),
+        net: get_u128(at + T_NET),
+        net_negative: Store.get(at + T_NET_NEGATIVE) != 0,
+        outside_0: get_u128(at + T_OUTSIDE_0),
+        outside_1: get_u128(at + T_OUTSIDE_1),
+    }
+}
+
+pub fn write_tick(slot: u64, t: Tick) needs { Store } {
+    let at: u64 = TICKS_AT + slot * TICK_WORDS
+    Store.set(at + T_INDEX, pack_tick(t.index))
+    set_u128(at + T_GROSS, t.gross)
+    set_u128(at + T_NET, t.net)
+    Store.set(at + T_NET_NEGATIVE, if t.net_negative { 1u64 } else { 0u64 })
+    set_u128(at + T_OUTSIDE_0, t.outside_0)
+    set_u128(at + T_OUTSIDE_1, t.outside_1)
+}
+
+/// The first slot whose tick is `index` or more (the number of ticks when there is none).
+pub fn lower_bound(index: i64) -> u64 needs { Store } {
+    let low: u64 = 0
+    let high: u64 = Store.get(P_TICKS)
+    while low < high {
+        let middle: u64 = (low + high) / 2
+        if unpack_tick(Store.get(TICKS_AT + middle * TICK_WORDS)) < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The tick at `index`, or an empty one.
+pub fn find_tick(index: i64) -> Tick needs { Store } {
+    let slot: u64 = lower_bound(index)
+    if slot < Store.get(P_TICKS) {
+        let t: Tick = read_tick(slot)
+        if t.index == index { return t }
+    }
+    empty_tick(index)
+}
+
+priv fn move_slot(from: u64, to: u64) needs { Store } {
+    for i in 0..TICK_WORDS {
+        Store.set(TICKS_AT + to * TICK_WORDS + i, Store.get(TICKS_AT + from * TICK_WORDS + i))
+    }
+}
+
+/// Writes `t` in its place; a tick left with no liquidity is taken out of the list.
+pub fn save_tick(t: Tick) needs { Store } fails { Fault } {
+    let count: u64 = Store.get(P_TICKS)
+    let slot: u64 = lower_bound(t.index)
+    let present: bool = slot < count && unpack_tick(Store.get(TICKS_AT + slot * TICK_WORDS)) == t.index
+    if num.is_zero(t.gross) {
+        if present {
+            for i in slot..count - 1 { move_slot(i + 1, i) }
+            Store.set(P_TICKS, count - 1)
+        }
+        return
+    }
+    if !present {
+        if count >= MAX_TICKS { fail .Full }
+        let i: u64 = count
+        while i > slot {
+            move_slot(i - 1, i)
+            i -= 1
+        }
+        Store.set(P_TICKS, count + 1)
+    }
+    write_tick(slot, t)
+}
+
+/// Adds or removes liquidity that ends at this tick. True when the tick became initialised or
+/// stopped being so.
+pub fn update_tick(mut t: Tick, tick_current: i64, delta: num.U256, removing: bool, growth_0: num.U256, growth_1: num.U256, upper: bool) -> bool fails { Fault } {
+    let before: num.U256 = t.gross
+    let after: num.U256 = add_delta(before, delta, removing)?
+    let flipped: bool = num.is_zero(after) != num.is_zero(before)
+    if num.is_zero(before) {
+        // By convention all growth before a tick was initialised happened below it.
+        if t.index <= tick_current {
+            t.outside_0 = growth_0
+            t.outside_1 = growth_1
+        }
+    }
+    t.gross = after
+    // net + delta at a lower tick, net - delta at an upper one.
+    let negative: bool = removing != upper
+    let net: num.U256 = t.net
+    if negative == t.net_negative {
+        net = sum(net, delta)?
+    } else if num.lt(net, delta) {
+        net = diff(delta, net)?
+        t.net_negative = negative
+    } else {
+        net = diff(net, delta)?
+    }
+    // The range of an i128.
+    let top: u64 = 0x8000_0000_0000_0000u64
+    if !fits_u128(net) || net.w[1] > top || (net.w[1] == top && (net.w[0] != 0 || !t.net_negative)) { fail .Overflow }
+    if num.is_zero(net) { t.net_negative = false }
+    t.net = net
+    flipped
+}
+
+/// `liquidity` plus or minus `delta`, inside a u128.
+pub fn add_delta(liquidity: num.U256, delta: num.U256, removing: bool) -> num.U256 fails { Fault } {
+    if removing {
+        if num.lt(liquidity, delta) || num.is_zero(delta) { fail .NotEnoughLiquidity }
+        diff(liquidity, delta)?
+    } else {
+        to_u128(sum(liquidity, delta)?)?
+    }
+}
+
+@derive(Copy)
+pub struct Growth {
+    pub g0: num.U256
+    pub g1: num.U256
+}
+
+/// Fee growth per unit of liquidity inside [lower, upper], modulo 2^128.
+pub fn growth_inside(lower: Tick, upper: Tick, tick_current: i64, global_0: num.U256, global_1: num.U256) -> Growth {
+    let below_0: num.U256 = lower.outside_0
+    let below_1: num.U256 = lower.outside_1
+    if tick_current < lower.index {
+        below_0 = wrap_sub(global_0, lower.outside_0)
+        below_1 = wrap_sub(global_1, lower.outside_1)
+    }
+    let above_0: num.U256 = upper.outside_0
+    let above_1: num.U256 = upper.outside_1
+    if tick_current >= upper.index {
+        above_0 = wrap_sub(global_0, upper.outside_0)
+        above_1 = wrap_sub(global_1, upper.outside_1)
+    }
+    Growth {
+        g0: wrap_sub(wrap_sub(global_0, below_0), above_0),
+        g1: wrap_sub(wrap_sub(global_1, below_1), above_1),
+    }
+}

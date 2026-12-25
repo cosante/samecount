@@ -1,0 +1,114 @@
+namespace perp
+
+// The venue's records. Field names and units follow velocity-exchange/protocol-v2 (Apache-2.0):
+// prices and quote money in 10^-6, base amounts in 10^-9, margin ratios and weights in 10^-4,
+// funding rates in 10^-9. See ../LICENSE-APACHE and ../NOTICE.
+
+/// Which requirement is computed. `Fill` is the half-way ratio used when an order fills.
+@derive(Copy, Eq)
+pub enum MarginType {
+    Initial
+    Fill
+    Maintenance
+}
+
+/// What an oracle reported. `delay` is in slots; `twap` and `twap5` are the market's own records.
+@derive(Copy)
+pub struct Oracle {
+    pub price: i64
+    pub conf: u64
+    pub delay: i64
+    pub has_points: bool
+    pub twap: i64
+    pub twap5: i64
+    /// Stable-coin feeds get three times the margin staleness.
+    pub stable: bool
+}
+
+@derive(Copy)
+pub struct Guard {
+    pub slots_stale_amm: i64
+    pub slots_stale_margin: i64
+    pub conf_max: u64
+    pub too_volatile_ratio: i64
+}
+
+/// The venue's default guard rails: 10 and 120 slots, 2% confidence, five times the average price.
+pub const GUARD: Guard = Guard { slots_stale_amm: 10i64, slots_stale_margin: 120i64, conf_max: 20000u64, too_volatile_ratio: 5i64 }
+
+/// A collateral or borrow asset. Market 0 is the quote currency and counts at full value.
+@derive(Copy)
+pub struct SpotMarket {
+    pub index: u64
+    pub decimals: u64
+    pub initial_asset_weight: u64
+    pub maintenance_asset_weight: u64
+    pub initial_liability_weight: u64
+    pub maintenance_liability_weight: u64
+    pub imf_factor: u64
+    /// Deposits above this value (quote) earn a smaller initial weight; 0 is off.
+    pub scale_initial_start: u64
+    pub deposit_balance: u64
+    pub cumulative_deposit_interest: u64
+    pub cumulative_borrow_interest: u64
+    /// 0 collateral, 1 protected, 2 cross, 3 isolated, 4 unlisted.
+    pub tier: u64
+    pub oracle: Oracle
+}
+
+@derive(Copy)
+pub struct PerpMarket {
+    /// A market being closed out: valued at `expiry_price`, no requirement.
+    pub settlement: bool
+    pub expiry_price: i64
+    /// 0 A, 1 B, 2 C, 3 speculative, 4 highly speculative, 5 isolated.
+    pub tier: u64
+    pub margin_ratio_initial: u64
+    pub margin_ratio_maintenance: u64
+    pub imf_factor: u64
+    pub unrealized_initial_weight: u64
+    pub unrealized_maintenance_weight: u64
+    pub unrealized_imf_factor: u64
+    pub unrealized_max_imbalance: u64
+    /// What the market owes its traders in open profit, in quote units. The caller computes it.
+    pub net_user_pnl: i64
+    pub cumulative_funding_long: i64
+    pub cumulative_funding_short: i64
+    pub liquidator_fee: u64
+    pub if_liquidation_fee: u64
+    pub step_size: u64
+    pub delay_override: i64
+    pub low_risk_delay_override: i64
+    pub oracle: Oracle
+}
+
+@derive(Copy)
+pub struct SpotPosition {
+    pub scaled_balance: u64
+    pub borrow: bool
+    pub open_bids: i64
+    pub open_asks: i64
+    pub open_orders: u64
+}
+
+@derive(Copy)
+pub struct PerpPosition {
+    pub base: i64
+    pub quote: i64
+    pub last_funding: i64
+    pub open_bids: i64
+    pub open_asks: i64
+    pub open_orders: u64
+    pub max_margin_ratio: u64
+}
+
+pub const SPOT_EMPTY: SpotPosition = SpotPosition { scaled_balance: 0u64, borrow: false, open_bids: 0i64, open_asks: 0i64, open_orders: 0u64 }
+pub const PERP_EMPTY: PerpPosition = PerpPosition { base: 0i64, quote: 0i64, last_funding: 0i64, open_bids: 0i64, open_asks: 0i64, open_orders: 0u64, max_margin_ratio: 0u64 }
+
+pub fn SpotPosition.is_available(p: SpotPosition) -> bool { p.scaled_balance == 0 && p.open_orders == 0 }
+
+pub fn SpotPosition.has_open_order(p: SpotPosition) -> bool { p.open_orders != 0 || p.open_bids != 0 || p.open_asks != 0 }
+
+pub fn PerpPosition.has_open_order(p: PerpPosition) -> bool { p.open_orders != 0 || p.open_bids != 0 || p.open_asks != 0 }
+
+pub fn PerpPosition.is_available(p: PerpPosition) -> bool { p.base == 0 && !p.has_open_order() && p.quote == 0 }

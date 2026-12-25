@@ -1,0 +1,9 @@
+Package {
+    name: "num_probe"
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../.." }
+        }
+    ]
+}

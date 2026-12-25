@@ -1,0 +1,90 @@
+namespace clmm
+
+// Helpers on num.U256 for the widths Raydium uses: u64 amounts and u128 prices and liquidities.
+// A u128 is a U256 whose two upper limbs are zero; a product of two of them needs 256 bits.
+
+pub const Q64: num.U256 = num.U256 { w: [0u64, 1u64, 0u64, 0u64] }
+pub const MAX_U64: num.U256 = num.U256 { w: [0xffff_ffff_ffff_ffffu64, 0u64, 0u64, 0u64] }
+pub const MAX_U128: num.U256 = num.U256 { w: [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0u64, 0u64] }
+
+pub fn fits_u128(x: num.U256) -> bool { x.w[2] | x.w[3] == 0 }
+
+/// `x` as a u128, or a refusal.
+pub fn to_u128(x: num.U256) -> num.U256 fails { Fault } {
+    if !fits_u128(x) { fail .Overflow }
+    x
+}
+
+pub fn small(x: num.U256) -> u64 fails { Fault } {
+    if x.w[1] | x.w[2] | x.w[3] != 0 { fail .Overflow }
+    x.w[0]
+}
+
+pub fn shr64(x: num.U256) -> num.U256 { num.U256 { w: [x.w[1], x.w[2], x.w[3], 0u64] } }
+
+/// `x * 2^64`; the caller knows the top limb is zero.
+pub fn shl64(x: num.U256) -> num.U256 { num.U256 { w: [0u64, x.w[0], x.w[1], x.w[2]] } }
+
+pub fn plus(a: u64, b: u64) -> u64 fails { Fault } {
+    if a > std.u64.MAX - b { fail .Overflow }
+    a + b
+}
+
+pub fn minus(a: u64, b: u64) -> u64 fails { Fault } {
+    if a < b { fail .Overflow }
+    a - b
+}
+
+/// `a * b / d` on u64, rounded down (Raydium's u64 MulDiv).
+pub fn part(a: u64, b: u64, d: u64) -> u64 fails { Fault } {
+    if d == 0 { fail .Overflow }
+    let q: num.U256 = try { num.mul_div_down(num.from_u64(a), num.from_u64(b), num.from_u64(d))? } catch { _ => MAX_U128 }
+    small(q)?
+}
+
+/// The same rounded up.
+pub fn part_up(a: u64, b: u64, d: u64) -> u64 fails { Fault } {
+    if d == 0 { fail .Overflow }
+    let q: num.U256 = try { num.mul_div_up(num.from_u64(a), num.from_u64(b), num.from_u64(d))? } catch { _ => MAX_U128 }
+    small(q)?
+}
+
+/// 256-bit `a * b / d`, rounded down; refused when the answer does not fit 256 bits.
+pub fn muldiv(a: num.U256, b: num.U256, d: num.U256) -> num.U256 fails { Fault } {
+    try { num.mul_div_down(a, b, d)? } catch { _ => fail .Overflow }
+}
+
+pub fn muldiv_up(a: num.U256, b: num.U256, d: num.U256) -> num.U256 fails { Fault } {
+    try { num.mul_div_up(a, b, d)? } catch { _ => fail .Overflow }
+}
+
+pub fn sum(a: num.U256, b: num.U256) -> num.U256 fails { Fault } {
+    try { num.add(a, b)? } catch { _ => fail .Overflow }
+}
+
+pub fn diff(a: num.U256, b: num.U256) -> num.U256 fails { Fault } {
+    try { num.sub(a, b)? } catch { _ => fail .Overflow }
+}
+
+pub fn times(a: num.U256, b: num.U256) -> num.U256 fails { Fault } {
+    try { num.mul(a, b)? } catch { _ => fail .Overflow }
+}
+
+pub fn over(a: num.U256, b: num.U256) -> num.U256 fails { Fault } {
+    try { num.div(a, b)? } catch { _ => fail .Overflow }
+}
+
+/// Addition modulo 2^128, for fee growth.
+@overflow(wrap)
+pub fn wrap_add(a: num.U256, b: num.U256) -> num.U256 {
+    let lo: u64 = a.w[0] + b.w[0]
+    let carry: u64 = if lo < a.w[0] { 1u64 } else { 0u64 }
+    num.U256 { w: [lo, a.w[1] + b.w[1] + carry, 0u64, 0u64] }
+}
+
+/// Subtraction modulo 2^128, for fee growth.
+@overflow(wrap)
+pub fn wrap_sub(a: num.U256, b: num.U256) -> num.U256 {
+    let borrow: u64 = if a.w[0] < b.w[0] { 1u64 } else { 0u64 }
+    num.U256 { w: [a.w[0] - b.w[0], a.w[1] - b.w[1] - borrow, 0u64, 0u64] }
+}

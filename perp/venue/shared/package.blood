@@ -1,0 +1,8 @@
+Package {
+    name: "venue"
+    entry: "venue.main"
+    deps: [
+        Dep { name: "perp", source: .Path { path: "../../core" } },
+        Dep { name: "num", source: .Path { path: "../../../num" } }
+    ]
+}

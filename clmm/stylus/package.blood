@@ -1,0 +1,12 @@
+Package {
+    name: "stylus_clmm"
+    entry: "clmm_stylus.main"
+    ffi: Ffi {
+        symbols: ["user_entrypoint", "vm_hooks__*"]
+    }
+    deps: [
+        Dep { name: "clmm", source: .Path { path: "../core" } },
+        Dep { name: "num", source: .Path { path: "../../num" } },
+        Dep { name: "stylus", source: .Path { path: "../../chain/stylus" }, allow_ffi: true }
+    ]
+}

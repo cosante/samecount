@@ -1,0 +1,14 @@
+Package {
+    name: "probe_native"
+    entry: "probe_native.main"
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../.." }
+        }
+        Dep {
+            name: "num_probe"
+            source: .Path { path: "../core" }
+        }
+    ]
+}

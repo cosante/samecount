@@ -1,0 +1,22 @@
+[package]
+name = "clmm-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Raydium's own program crate, unchanged, linked as a library (Apache-2.0).
+raydium-clmm = { git = "https://github.com/raydium-io/raydium-clmm", rev = "7eb1844e23285189be168f7735ef558fba802c36", default-features = false, features = ["no-entrypoint", "no-log-ix-name"] }
+anchor-lang = "=1.0.2"
+solana-sysvar = "=3.1.1"
+
+[dev-dependencies]
+proptest = "1"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+debug = 0
+overflow-checks = true
+codegen-units = 16

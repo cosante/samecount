@@ -1,0 +1,8 @@
+refused: a transfer on Stylus
+  [check] rejected service_wiring: this call needs `stylus.Tokens`, which the enclosing definition does not hold — write `needs { stylus.Tokens }` on it, or provide it at the root (venue_stylus.run) at perp/venue/.rights/program.blood:83:5 (expr 60)
+refused: a call on Stylus
+  [check] rejected service_wiring: this call needs `stylus.Calls`, which the enclosing definition does not hold — write `needs { stylus.Calls }` on it, or provide it at the root (venue_stylus.run) at perp/venue/.rights/program.blood:83:13 (expr 60)
+refused: a transfer on Solana
+  [check] rejected service_wiring: this call needs `sol.Tokens`, which the enclosing definition does not hold — write `needs { sol.Tokens }` on it, or provide it at the root (venue_sol.run) at perp/venue/.rights/program.blood:24:5 (expr 12)
+refused: a call on Solana
+  [check] rejected service_wiring: this call needs `sol.Calls`, which the enclosing definition does not hold — write `needs { sol.Calls }` on it, or provide it at the root (venue_sol.run) at perp/venue/.rights/program.blood:24:5 (expr 12)

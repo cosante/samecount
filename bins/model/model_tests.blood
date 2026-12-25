@@ -1,0 +1,346 @@
+namespace bins_model
+
+// Model checking with pkg/verify: the real core (package bins) on a three-bin pool, two actors and
+// small amounts. `verify` walks every reachable state for every order of actions up to the step bound.
+//
+// Checked in every state:
+//   money    wallets + reserves == what there was at the start, for X and for Y
+//   shares   a bin's supply == the actors' shares + the locked MINIMUM_SHARES
+//   sides    bins above the active one hold only X, bins below only Y
+// Checked on every step:
+//   quote    what `quote` says before a swap is what the swap then does
+//   value    no bin's value per share (L / supply) ever falls
+//   deposit  adding and taking out at once never does better than the swap with the same input
+//   alone    (second model) an actor who trades against passive liquidity and holds no shares never
+//            has more of both tokens than at the start, or more of one and the same of the other
+
+const BINS: u64 = 3
+const ADD: u64 = 2000
+const SMALL: u64 = 700
+const BIG: u64 = 5000
+const WALLET: u64 = 20000
+const SEED: u64 = 3000
+
+const BROKE_VALUE: u64 = 1
+const BROKE_DEPOSIT: u64 = 2
+const BROKE_QUOTE: u64 = 4
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub left: u64
+    pub x: [u64; 3]
+    pub y: [u64; 3]
+    pub supply: [u64; 3]
+    pub mine: [u64; 6]
+    pub wx: [u64; 2]
+    pub wy: [u64; 2]
+    pub active: u64
+    pub va: u64
+    pub vr: u64
+    pub ir: u64
+    pub age: u64
+    pub broken: u64
+}
+
+@derive(Copy)
+pub enum Act {
+    Add { who: u64, k: u64, kind: u64 }
+    Remove { who: u64, k: u64, half: bool }
+    Swap { who: u64, x_for_y: bool, big: bool }
+    Wait { long: bool }
+}
+
+@derive(Copy)
+pub struct Model {
+    pub empty: bins.Pool
+    pub steps: u64
+    /// Only actor 1 acts; actor 0's seeded liquidity stays.
+    pub alone: bool
+    // Mutants: a core with a rule taken out. The checker has to find each one.
+    pub no_composition_fee: bool
+    pub generous_swap: bool
+}
+
+/// Fees are 5% and up, so that fee arithmetic is visible in small amounts; `free` takes every fee
+/// away, which leaves rounding alone to protect the money.
+priv fn params(free: bool) -> bins.Params {
+    bins.Params { bin_step: 100u64, base_factor: if free { 0u64 } else { 50000u64 }, var_control: if free { 0u64 } else { 500000u64 }, filter_period: 30u64, decay_period: 600u64, reduction: 5000u64, max_va: 100000u64 }
+}
+
+priv const T0: u64 = 1000
+
+fn model(steps: u64, alone: bool, free: bool) -> Model fails { bins.Fault, num.MathError } {
+    let empty: bins.Pool = bins.blank()
+    bins.init(mut empty, params(free), bins.ZERO_ID - 1, BINS, bins.ZERO_ID, T0)?
+    Model { empty: empty, steps: steps, alone: alone, no_composition_fee: false, generous_swap: false }
+}
+
+priv fn pool_of(m: Model, s: State) -> bins.Pool {
+    let p: bins.Pool = m.empty
+    p.active = p.base + s.active
+    p.vol = bins.Volatility { va: s.va, vr: s.vr, ir: p.base + s.ir, last: T0 }
+    for k in 0..BINS {
+        p.bins[k] = bins.Bin { price: p.bins[k].price, x: s.x[k], y: s.y[k], supply: s.supply[k] }
+    }
+    p
+}
+
+priv fn store(mut s: State, p: bins.Pool) {
+    s.active = p.active - p.base
+    s.va = p.vol.va
+    s.vr = p.vol.vr
+    s.ir = p.vol.ir - p.base
+    for k in 0..BINS {
+        s.x[k] = p.bins[k].x
+        s.y[k] = p.bins[k].y
+        s.supply[k] = p.bins[k].supply
+    }
+}
+
+priv fn value_of(price: num.U256, x: u64, y: u64) -> num.U256 fails { num.MathError } {
+    num.add(num.mul(num.from_u64(x), price)?, num.mul(num.from_u64(y), bins.one_q64())?)?
+}
+
+/// Did any bin's L / supply fall from `before` to `after`? Compared by cross-multiplying.
+priv fn value_fell(before: bins.Pool, after: bins.Pool) -> bool fails { num.MathError } {
+    for k in 0..BINS {
+        let a: bins.Bin = before.bins[k]
+        let b: bins.Bin = after.bins[k]
+        if a.supply == 0 { continue }
+        let old: num.U256 = num.mul(value_of(a.price, a.x, a.y)?, num.from_u64(b.supply))?
+        let new: num.U256 = num.mul(value_of(b.price, b.x, b.y)?, num.from_u64(a.supply))?
+        if num.lt(new, old) { return true }
+    }
+    false
+}
+
+/// After depositing (dx, dy) for `shares`, taking them straight out gives (bx, by). If that turned
+/// one token into the other, a real swap of the same input must have given at least as much, up to
+/// two units of each token of rounding.
+priv fn cheaper_than_swap(bin: bins.Bin, dx: u64, dy: u64, bx: u64, by: u64, rate: u64) -> bool fails { num.MathError } {
+    let x_for_y: bool = bx < dx && by > dy
+    let y_for_x: bool = by < dy && bx > dx
+    if !x_for_y && !y_for_x { return false }
+    let paid: u64 = if x_for_y { dx - bx } else { dy - by }
+    let got: u64 = if x_for_y { by - dy } else { bx - dx }
+    let net: u64 = paid - num.to_u64(num.mul_div_up(num.from_u64(paid), num.from_u64(rate), num.from_u64(bins.FEE_ONE))?)?
+    let slack: num.U256 = value_of(bin.price, 2u64, 2u64)?
+    let in_value: num.U256 = num.mul(num.from_u64(net), if x_for_y { bin.price } else { bins.one_q64() })?
+    let out_value: num.U256 = num.mul(num.from_u64(got), if x_for_y { bins.one_q64() } else { bin.price })?
+    num.lt(num.add(in_value, slack)?, out_value)
+}
+
+priv fn do_add(m: Model, mut s: State, who: u64, k: u64, kind: u64) fails { bins.Fault, num.MathError } {
+    let p: bins.Pool = pool_of(m, s)
+    let before: bins.Pool = p
+    let dx: u64 = if kind == 1 { 0u64 } else { ADD }
+    let dy: u64 = if kind == 0 { 0u64 } else { ADD }
+    if s.wx[who] < dx || s.wy[who] < dy { fail bins.Fault.NoShares }
+    let id: u64 = p.base + k
+    let rate: u64 = bins.rate_now(p, T0 + s.age)?
+    let shares: u64 = bins.add_at(mut p, id, dx, dy, if m.no_composition_fee { 0u64 } else { rate })?
+    if id == before.active {
+        let after: bins.Bin = p.bins[k]
+        let bx: u64 = bins.pro_rata(after.x, shares, after.supply)?
+        let by: u64 = bins.pro_rata(after.y, shares, after.supply)?
+        if cheaper_than_swap(before.bins[k], dx, dy, bx, by, rate)? { s.broken |= BROKE_DEPOSIT }
+    }
+    if value_fell(before, p)? { s.broken |= BROKE_VALUE }
+    s.wx[who] -= dx
+    s.wy[who] -= dy
+    s.mine[who * 3 + k] += shares
+    store(mut s, p)
+}
+
+priv fn do_remove(m: Model, mut s: State, who: u64, k: u64, half: bool) fails { bins.Fault, num.MathError } {
+    let p: bins.Pool = pool_of(m, s)
+    let before: bins.Pool = p
+    let have: u64 = s.mine[who * 3 + k]
+    let shares: u64 = if half { have / 2 } else { have }
+    let got: bins.Amounts = bins.remove(mut p, p.base + k, shares)?
+    if value_fell(before, p)? { s.broken |= BROKE_VALUE }
+    s.wx[who] += got.x
+    s.wy[who] += got.y
+    s.mine[who * 3 + k] = have - shares
+    store(mut s, p)
+}
+
+priv fn do_swap(m: Model, mut s: State, who: u64, x_for_y: bool, big: bool) fails { bins.Fault, num.MathError } {
+    let p: bins.Pool = pool_of(m, s)
+    let before: bins.Pool = p
+    let amount: u64 = if big { BIG } else { SMALL }
+    if (if x_for_y { s.wx[who] } else { s.wy[who] }) < amount { fail bins.Fault.NoShares }
+    let asked: bins.Trade = bins.quote(p, x_for_y, amount, T0 + s.age)?
+    let done: bins.Trade = bins.swap(mut p, x_for_y, amount, 0u64, T0 + s.age)?
+    if asked.used != done.used || asked.out != done.out || asked.fee != done.fee { s.broken |= BROKE_QUOTE }
+    let out: u64 = done.out
+    if m.generous_swap {
+        // One unit more than the formula gives, out of the bin the swap ended in.
+        let k: u64 = p.active - p.base
+        let bin: bins.Bin = p.bins[k]
+        let spare: u64 = if x_for_y { bin.y } else { bin.x }
+        if spare > 0 {
+            out += 1
+            p.bins[k] = bins.Bin { price: bin.price, x: if x_for_y { bin.x } else { bin.x - 1 }, y: if x_for_y { bin.y - 1 } else { bin.y }, supply: bin.supply }
+        }
+    }
+    if value_fell(before, p)? { s.broken |= BROKE_VALUE }
+    if x_for_y {
+        s.wx[who] -= done.used
+        s.wy[who] += out
+    } else {
+        s.wy[who] -= done.used
+        s.wx[who] += out
+    }
+    s.age = 0
+    store(mut s, p)
+}
+
+priv fn seeded(m: Model) -> State fails { bins.Fault, num.MathError } {
+    let s: State = State {
+        left: m.steps, x: [0u64; 3], y: [0u64; 3], supply: [0u64; 3], mine: [0u64; 6],
+        wx: [WALLET; 2], wy: [WALLET; 2], active: 1u64, va: 0u64, vr: 0u64, ir: 1u64, age: 0u64, broken: 0u64,
+    }
+    let p: bins.Pool = m.empty
+    let a: u64 = bins.add(mut p, p.base, 0u64, SEED, T0)?
+    let b: u64 = bins.add(mut p, p.base + 1, SEED, SEED, T0)?
+    let c: u64 = bins.add(mut p, p.base + 2, SEED, 0u64, T0)?
+    s.mine[0] = a
+    s.mine[1] = b
+    s.mine[2] = c
+    s.wx[0] -= 2 * SEED
+    s.wy[0] -= 2 * SEED
+    store(mut s, p)
+    s
+}
+
+impl verify.Model<State, Act> for Model {
+    fn init(m: Self, mut out: Vec<State>) {
+        try { out.push(seeded(m)?) } catch { _ => {} }
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.left == 0 { return }
+        let first: u64 = if m.alone { 1u64 } else { 0u64 }
+        for who in first..2u64 {
+            for k in 0..BINS {
+                for kind in 0..3u64 { out.push(Act.Add { who: who, k: k, kind: kind }) }
+                out.push(Act.Remove { who: who, k: k, half: false })
+                out.push(Act.Remove { who: who, k: k, half: true })
+            }
+            out.push(Act.Swap { who: who, x_for_y: true, big: false })
+            out.push(Act.Swap { who: who, x_for_y: true, big: true })
+            out.push(Act.Swap { who: who, x_for_y: false, big: false })
+            out.push(Act.Swap { who: who, x_for_y: false, big: true })
+        }
+        out.push(Act.Wait { long: false })
+        out.push(Act.Wait { long: true })
+    }
+
+    /// An action the core refuses is no step.
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let n: State = s
+        n.left -= 1
+        let refused: bool = false
+        try {
+            match a {
+                .Add { who, k, kind } => do_add(m, mut n, who, k, kind)?,
+                .Remove { who, k, half } => do_remove(m, mut n, who, k, half)?,
+                .Swap { who, x_for_y, big } => do_swap(m, mut n, who, x_for_y, big)?,
+                .Wait { long } => { n.age = if long { 700u64 } else { 60u64 } },
+            }
+        } catch { _ => { refused = true } }
+        if refused { .None } else { .Some(n) }
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let x: u64 = s.wx[0] + s.wx[1] + s.x[0] + s.x[1] + s.x[2]
+        let y: u64 = s.wy[0] + s.wy[1] + s.y[0] + s.y[1] + s.y[2]
+        if x != 2 * WALLET || y != 2 * WALLET { broken.push(verify.FailureId.invariant("money", .Custom("money"))) }
+        for k in 0..BINS {
+            let owned: u64 = s.mine[k] + s.mine[3 + k]
+            let locked: u64 = if s.supply[k] > 0 { bins.MINIMUM_SHARES } else { 0u64 }
+            if s.supply[k] != owned + locked { broken.push(verify.FailureId.invariant("shares", .Custom("shares"))) }
+            if (k > s.active && s.y[k] != 0) || (k < s.active && s.x[k] != 0) {
+                broken.push(verify.FailureId.invariant("sides", .Custom("sides")))
+            }
+        }
+        if s.broken & BROKE_VALUE != 0 { broken.push(verify.FailureId.invariant("value", .Custom("value"))) }
+        if s.broken & BROKE_DEPOSIT != 0 { broken.push(verify.FailureId.invariant("deposit", .Custom("deposit"))) }
+        if s.broken & BROKE_QUOTE != 0 { broken.push(verify.FailureId.invariant("quote", .Custom("quote"))) }
+        if m.alone {
+            let none: bool = s.mine[3] == 0 && s.mine[4] == 0 && s.mine[5] == 0
+            let more: bool = s.wx[1] >= WALLET && s.wy[1] >= WALLET && (s.wx[1] > WALLET || s.wy[1] > WALLET)
+            if none && more { broken.push(verify.FailureId.invariant("alone", .Custom("alone"))) }
+        }
+    }
+}
+
+impl verify.Named<Act> for Model {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Add { who, k, kind } => "add(actor $who, bin $k, ${if kind == 0 { "x" } else if kind == 1 { "y" } else { "x and y" }})",
+            .Remove { who, k, half } => "remove(actor $who, bin $k, ${if half { "half" } else { "all" }})",
+            .Swap { who, x_for_y, big } => "swap(actor $who, ${if x_for_y { "x for y" } else { "y for x" }}, ${if big { BIG } else { SMALL }})",
+            .Wait { long } => "wait(${if long { 700u64 } else { 60u64 }} s)",
+        }
+    }
+}
+
+/// One line per run, for the table in bins/README.md.
+fn describe(name: str, m: Model, proof: verify.Proof<Act>) -> str {
+    match proof {
+        .Proved { stats } => match stats {
+            .Graph { states, edges, depth, .. } => "$name: proved, $states states, $edges steps between them, depth $depth",
+            _ => "$name: proved",
+        },
+        .Violated { id, witness, .. } => {
+            let line: str = "$name: violated ${id.text()}"
+            if witness is .Trace { steps, .. } {
+                for a in steps { line.push("; ${verify.Named.action_name(m, a)}") }
+            }
+            line
+        },
+        .Bounded { states, .. } => "$name: bounded only, $states states",
+        _ => "$name: no verdict",
+    }
+}
+
+fn run(m: Model, name: str) needs { std.test.Asserts } {
+    let spec = verify.spec<Model, State, Act>(m)
+    let found = spec.try_explore(.{ name: name.clone() })
+    let _ = dbg(describe(name, m, found.verdict))
+    found.verdict.assert_proved()
+}
+
+test "every order of 5 actions, two actors" {
+    try { run(model(5u64, false, false)?, "two actors") } catch { _ => { assert false } }
+}
+
+test "every order of 7 actions, one actor against passive liquidity" {
+    try { run(model(7u64, true, false)?, "alone") } catch { _ => { assert false } }
+}
+
+test "without fees, rounding alone keeps the money: every order of 5 actions, two actors" {
+    try { run(model(5u64, false, true)?, "two actors, no fees") } catch { _ => { assert false } }
+}
+
+test "a pool without the composition fee is caught" {
+    try {
+        let m: Model = model(3u64, true, false)?
+        m.no_composition_fee = true
+        let found = verify.spec<Model, State, Act>(m).try_explore(.{ name: "mutant: no composition fee" })
+        let _ = dbg(describe("mutant", m, found.verdict))
+        found.verdict.assert_violated()
+    } catch { _ => { assert false } }
+}
+
+test "a swap that pays one unit too much is caught" {
+    try {
+        let m: Model = model(2u64, true, true)?
+        m.generous_swap = true
+        let found = verify.spec<Model, State, Act>(m).try_explore(.{ name: "mutant: generous swap" })
+        let _ = dbg(describe("mutant", m, found.verdict))
+        found.verdict.assert_violated()
+    } catch { _ => { assert false } }
+}

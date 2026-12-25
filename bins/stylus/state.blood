@@ -1,0 +1,128 @@
+namespace bins_stylus
+
+// Storage. Slot numbers are the word itself; a position word is keccak(owner ‖ bin offset).
+//   0  1 once initialised | bin_step | base_factor | var_control
+//   1  filter | decay | reduction | max_va
+//   2  va | vr | ir | last
+//   3  base | active | mask of the bins with shares | lock
+//   4  token X        5  token Y
+//   100 + k           x | y | supply of bin k
+// Four u64 per word, the first in the highest 8 bytes. Prices are not stored: they are the ladder
+// `bins.open` computes from the base id, so chain and bot get them from the same code.
+
+priv fn number(n: u64, mut slot: [u8]) {
+    for i in 0..32u64 { slot[i] = 0u8 }
+    for i in 0..8u64 { slot[31 - i] = (n >> (i * 8)).to_u8() }
+}
+
+priv fn unpack(word: [u8]) -> [u64; 4] {
+    let out: [u64; 4] = [0u64; 4]
+    for i in 0..32u64 { out[i / 8] = (out[i / 8] << 8) | word[i].to_u64() }
+    out
+}
+
+priv fn pack(values: [u64; 4], mut word: [u8]) {
+    for i in 0..32u64 { word[i] = (values[i / 8] >> ((7 - i % 8) * 8)).to_u8() }
+}
+
+pub fn read(n: u64) -> [u64; 4] needs { stylus.Reads } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    number(n, mut slot)
+    stylus.Reads.load(slot, mut word)
+    unpack(word)
+}
+
+pub fn write(n: u64, values: [u64; 4]) needs { stylus.Writes } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    number(n, mut slot)
+    pack(values, mut word)
+    stylus.Writes.store(slot, word)
+}
+
+pub fn read_address(n: u64, mut out: [u8]) needs { stylus.Reads } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    number(n, mut slot)
+    stylus.Reads.load(slot, mut word)
+    for i in 0..20u64 { out[i] = word[12 + i] }
+}
+
+pub fn write_address(n: u64, address: [u8]) needs { stylus.Writes } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    number(n, mut slot)
+    for i in 0..20u64 { word[12 + i] = address[i] }
+    stylus.Writes.store(slot, word)
+}
+
+/// The pool as stored. Only bins marked in the mask are read.
+pub fn load(mut pool: bins.Pool) needs { stylus.Reads } fails { bins.Fault, num.MathError, Refused } {
+    let a: [u64; 4] = read(0)
+    if a[0] != 1 { fail Refused.NotInitialised }
+    let b: [u64; 4] = read(1)
+    let v: [u64; 4] = read(2)
+    let s: [u64; 4] = read(3)
+    let params = bins.Params {
+        bin_step: a[1], base_factor: a[2], var_control: a[3],
+        filter_period: b[0], decay_period: b[1], reduction: b[2], max_va: b[3],
+    }
+    bins.init(mut pool, params, s[0], bins.WINDOW, s[1], 0u64)?
+    pool.vol = bins.Volatility { va: v[0], vr: v[1], ir: v[2], last: v[3] }
+    for k in 0..bins.WINDOW {
+        if (s[2] >> k) & 1 == 0 { continue }
+        let w: [u64; 4] = read(100 + k)
+        pool.bins[k] = bins.Bin { price: pool.bins[k].price, x: w[0], y: w[1], supply: w[2] }
+    }
+}
+
+/// Writes the active bin, the volatility and every bin with shares. `lock` is left as it is.
+pub fn save(pool: bins.Pool) needs { stylus.Reads, stylus.Writes } {
+    let s: [u64; 4] = read(3)
+    let mask: u64 = 0
+    for k in 0..bins.WINDOW {
+        let b: bins.Bin = pool.bins[k]
+        if b.supply == 0 { continue }
+        mask |= 1u64 << k
+        write(100 + k, [b.x, b.y, b.supply, 0u64])
+    }
+    write(2, [pool.vol.va, pool.vol.vr, pool.vol.ir, pool.vol.last])
+    write(3, [pool.base, pool.active, mask, s[3]])
+}
+
+pub fn set_lock(value: u64) needs { stylus.Reads, stylus.Writes } {
+    let s: [u64; 4] = read(3)
+    write(3, [s[0], s[1], s[2], value])
+}
+
+priv fn share_slot(owner: [u8], k: u64, mut slot: [u8]) needs { stylus.Env } {
+    let data: [u8; 21] = [0u8; 21]
+    for i in 0..20u64 { data[i] = owner[i] }
+    data[20] = k.to_u8()
+    stylus.Env.keccak(data, mut slot)
+}
+
+/// The owner's shares in the bins `lo ..= hi`; the others are left 0 and are not written back.
+pub fn read_shares(owner: [u8], lo: u64, hi: u64) -> [u64; 32] needs { stylus.Reads, stylus.Env } {
+    let owned: [u64; 32] = [0u64; 32]
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    for k in lo..(hi + 1) {
+        share_slot(owner, k, mut slot)
+        stylus.Reads.load(slot, mut word)
+        let parts: [u64; 4] = unpack(word)
+        owned[k] = parts[3]
+    }
+    owned
+}
+
+pub fn write_shares(owner: [u8], owned: [u64; 32], lo: u64, hi: u64) needs { stylus.Writes, stylus.Env } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    for k in lo..(hi + 1) {
+        share_slot(owner, k, mut slot)
+        pack([0u64, 0u64, 0u64, owned[k]], mut word)
+        stylus.Writes.store(slot, word)
+    }
+}

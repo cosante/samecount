@@ -1,0 +1,75 @@
+namespace clmm
+
+// What a transaction asks of a pool and what it moves, the same for every chain: the chain's program
+// reads the bytes and moves the tokens, this decides.
+
+/// What the instruction asks for, read before the pool is touched.
+@derive(Copy)
+pub struct Request {
+    pub tag: u8
+    pub slot: u64
+    pub flags: u8
+    pub amount: u64
+    pub lower: u64
+    pub upper: u64
+    pub size: num.U256
+    pub bound_0: u64
+    pub bound_1: u64
+}
+
+/// What the pool's operation wants moved: into the vaults, or out of them.
+@derive(Copy)
+pub struct Moves {
+    pub in_0: u64
+    pub in_1: u64
+    pub out_0: u64
+    pub out_1: u64
+}
+
+/// A swap as a trader asks for it: `swap` with the two checks Raydium's instruction makes around
+/// its swap loop (instructions/swap.rs, exact_internal). Both amounts must move, and without a price
+/// limit of one's own the fixed amount must move whole.
+pub fn exact_swap(amount: u64, limit: num.U256, zero_for_one: bool, base_input: bool) -> Swapped needs { Store } fails { Fault } {
+    let s: Swapped = swap(amount, limit, zero_for_one, base_input)?
+    if s.amount_0 == 0 || s.amount_1 == 0 { fail .TooSmall }
+    let fixed: u64 = if zero_for_one == base_input { s.amount_0 } else { s.amount_1 }
+    if num.is_zero(limit) && fixed != amount { fail .PartialFill }
+    s
+}
+
+/// Tags: 1 open, 2 increase, 3 decrease (zero only collects), 4 swap.
+pub fn operate(r: Request, owner: [u64; 4]) -> Moves needs { Store } fails { Fault } {
+    if r.tag == 4 {
+        let zero_for_one: bool = r.flags & 1u8 != 0
+        let base_input: bool = r.flags & 2u8 != 0
+        let s = exact_swap(r.amount, r.size, zero_for_one, base_input)?
+        let into: u64 = if zero_for_one { s.amount_0 } else { s.amount_1 }
+        let out: u64 = if zero_for_one { s.amount_1 } else { s.amount_0 }
+        // The least to receive when the input is fixed, the most to pay when the output is.
+        if base_input {
+            if out < r.bound_0 { fail .Slippage }
+        } else if into > r.bound_0 {
+            fail .Slippage
+        }
+        return if zero_for_one {
+            Moves { in_0: into, in_1: 0u64, out_0: 0u64, out_1: out }
+        } else {
+            Moves { in_0: 0u64, in_1: into, out_0: out, out_1: 0u64 }
+        }
+    }
+    if r.tag == 1 {
+        let d = open(r.slot, owner, unpack_tick(r.lower), unpack_tick(r.upper), r.size, r.bound_0, r.bound_1)?
+        return Moves { in_0: d.amount_0, in_1: d.amount_1, out_0: 0u64, out_1: 0u64 }
+    }
+    // Only the position's owner may change it.
+    let held: [u64; 4] = position_owner(r.slot)?
+    for i in 0..4u64 { if held[i] != owner[i] { fail .NotOwner } }
+    if r.tag == 2 {
+        let d = increase(r.slot, r.size, r.bound_0, r.bound_1)?
+        Moves { in_0: d.amount_0, in_1: d.amount_1, out_0: 0u64, out_1: 0u64 }
+    } else {
+        let p = decrease(r.slot, r.size, r.bound_0, r.bound_1)?
+        // The maths has already refused a sum that does not fit.
+        Moves { in_0: 0u64, in_1: 0u64, out_0: p.principal.amount_0 + p.fees.amount_0, out_1: p.principal.amount_1 + p.fees.amount_1 }
+    }
+}

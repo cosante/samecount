@@ -1,0 +1,21 @@
+namespace probe_native
+
+// Records on stdin, answers on stdout, until the input ends.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let out: [u8; 33] = [0u8; 33]
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            let answers = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while buf.len() - at >= num_probe.IN {
+                num_probe.eval(buf.view_range(at, at + num_probe.IN), mut out)
+                answers.push_bytes(out)
+                at += num_probe.IN
+            }
+            buf.consume(at)
+            std.sys.Stdio.write_out(answers.view_of())?
+        }
+        0u8
+    } catch { _ => 1u8 }
+}

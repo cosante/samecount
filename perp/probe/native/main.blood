@@ -1,0 +1,30 @@
+namespace probe_native
+
+// Records on stdin (224 little-endian words), answers on stdout (40 words), until the input ends.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let d: [u64; 224] = [0u64; 224]
+    let out: [u64; 40] = [0u64; 40]
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            let answers = std.bytes.Bytes.new()
+            let at: u64 = 0
+            let bytes: [u8] = buf.view_of()
+            while buf.len() - at >= probe.IN * 8 {
+                for w in 0..probe.IN {
+                    let v: u64 = 0
+                    for k in 0..8u64 { v |= bytes[at + w * 8 + k].to_u64() << (k * 8) }
+                    d[w] = v
+                }
+                probe.eval(d, mut out)
+                for w in 0..probe.OUT {
+                    for k in 0..8u64 { answers.push_byte((out[w] >> (k * 8)).to_u8()) }
+                }
+                at += probe.IN * 8
+            }
+            buf.consume(at)
+            std.sys.Stdio.write_out(answers.view_of())?
+        }
+        0u8
+    } catch { _ => 1u8 }
+}

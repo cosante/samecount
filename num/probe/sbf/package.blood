@@ -1,0 +1,15 @@
+Package {
+    name: "probe_sbf"
+    entry: "probe_sbf.main"
+    ffi: Ffi { symbols: ["sol_*", "entrypoint"] }
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../.." }
+        }
+        Dep {
+            name: "num_probe"
+            source: .Path { path: "../core" }
+        }
+    ]
+}

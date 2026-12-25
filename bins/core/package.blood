@@ -1,0 +1,10 @@
+Package {
+    name: "bins"
+    entry: "bins.main"
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../../num" }
+        }
+    ]
+}

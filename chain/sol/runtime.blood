@@ -1,0 +1,156 @@
+namespace sol
+
+// Syscalls, and the calls whose C structures are built in tool/sbf/rt.c (bc_*).
+
+extern service Sys {
+    fn log(message: [u8]) = "sol_log_";
+    fn log_u64(a: u64, b: u64, c: u64, d: u64, e: u64) = "sol_log_64_";
+    fn clock(@ptr mut out: [u64]) -> u64 = "sol_get_clock_sysvar";
+}
+
+extern service Cpi {
+    fn call(program: u64, metas: [u64], data: [u8], tag: [u8], key_a: u64, key_b: u64, bump: u64) -> u64 = "bc_invoke";
+    fn is_pda(account: u64, program: u64, tag: [u8], key_a: u64, key_b: u64, bump: u64) -> u64 = "bc_is_pda";
+}
+
+pub service Log {
+    fn text(message: [u8]);
+    fn nums(a: u64, b: u64);
+}
+
+pub layer Log.Live: Log needs { Sys } {
+    fn text(message: [u8]) {
+        Sys.log(message)
+    }
+    fn nums(a: u64, b: u64) {
+        Sys.log_u64(a, b, 0, 0, 0)
+    }
+}
+
+@derive(Copy)
+pub struct Now {
+    pub slot: u64
+    pub epoch: u64
+    pub unix_time: u64
+}
+
+pub service Clock {
+    fn now() -> Now;
+}
+
+pub layer Clock.Live: Clock needs { Sys } {
+    fn now() -> Now {
+        let raw: [u64; 5] = [0u64; 5]
+        assert Sys.clock(mut raw) == 0
+        Now { slot: raw[0], epoch: raw[2], unix_time: raw[4] }
+    }
+}
+
+/// The seeds of a program address: `tag`, then up to two keys, then the bump. A key account that is
+/// not used is `SKIP`.
+@derive(Copy)
+pub struct Signer {
+    pub key_a: u64
+    pub key_b: u64
+    pub bump: u64
+}
+
+const SKIP: u64 = 0u64
+const UNSIGNED: u64 = 256u64
+
+/// The address of an account's key, to use as a seed.
+@overflow(wrap)
+pub fn seed_of(a: Account) -> u64 { a.at + 8 }
+
+priv const WRITABLE: u64 = 1u64
+priv const SIGNS: u64 = 2u64
+
+/// Moving value: SOL and SPL tokens. It can reach only the system and token programs.
+pub service Tokens {
+    /// SOL out of a wallet that signed the transaction.
+    fn send(system: Account, from: Account, to: Account, amount: u64) fails { Fault };
+    /// SOL out of this program's address; `seeds` prove it.
+    fn send_signed(system: Account, from: Account, to: Account, amount: u64, tag: [u8], seeds: Signer) fails { Fault };
+    /// SPL token transfer by an authority that signed.
+    fn transfer(token: Account, from: Account, to: Account, authority: Account, amount: u64) fails { Fault };
+    /// SPL token transfer where the authority is this program's address.
+    fn transfer_signed(token: Account, from: Account, to: Account, authority: Account, amount: u64, tag: [u8], seeds: Signer) fails { Fault };
+}
+
+priv fn le(mut out: [u8], at: u64, value: u64) {
+    for i in 0..8u64 { out[at + i] = (value >> (i * 8)).to_u8() }
+}
+
+priv fn system_transfer(system: Account, from: Account, to: Account, amount: u64, tag: [u8], seeds: Signer) needs { Cpi } fails { Fault } {
+    if system.key != SYSTEM_PROGRAM { fail .WrongProgram }
+    let data: [u8; 12] = [0u8; 12]
+    data[0] = 2u8
+    le(mut data, 4, amount)
+    let metas: [u64; 4] = [from.at, WRITABLE | SIGNS, to.at, WRITABLE]
+    let failed: u64 = Cpi.call(system.at, metas, data, tag, seeds.key_a, seeds.key_b, seeds.bump)
+    if failed != 0 { fail .CallFailed }
+}
+
+priv fn token_transfer(token: Account, from: Account, to: Account, authority: Account, amount: u64, tag: [u8], seeds: Signer) needs { Cpi } fails { Fault } {
+    if token.key != TOKEN_PROGRAM { fail .WrongProgram }
+    let data: [u8; 9] = [0u8; 9]
+    data[0] = 3u8
+    le(mut data, 1, amount)
+    let metas: [u64; 6] = [from.at, WRITABLE, to.at, WRITABLE, authority.at, SIGNS]
+    let failed: u64 = Cpi.call(token.at, metas, data, tag, seeds.key_a, seeds.key_b, seeds.bump)
+    if failed != 0 { fail .CallFailed }
+}
+
+priv const PLAIN: Signer = Signer { key_a: 0u64, key_b: 0u64, bump: 256u64 }
+
+pub layer Tokens.Live: Tokens needs { Cpi } {
+    fn send(system: Account, from: Account, to: Account, amount: u64) fails { Fault } {
+        system_transfer(system, from, to, amount, b"", PLAIN)?
+    }
+    fn send_signed(system: Account, from: Account, to: Account, amount: u64, tag: [u8], seeds: Signer) fails { Fault } {
+        system_transfer(system, from, to, amount, tag, seeds)?
+    }
+    fn transfer(token: Account, from: Account, to: Account, authority: Account, amount: u64) fails { Fault } {
+        token_transfer(token, from, to, authority, amount, b"", PLAIN)?
+    }
+    fn transfer_signed(token: Account, from: Account, to: Account, authority: Account, amount: u64, tag: [u8], seeds: Signer) fails { Fault } {
+        token_transfer(token, from, to, authority, amount, tag, seeds)?
+    }
+}
+
+@derive(Copy)
+pub struct Meta {
+    pub account: Account
+    pub writable: bool
+    pub signer: bool
+}
+
+/// Calling another program with up to four accounts. `CallFailed` covers a refusal by the callee
+/// that Solana lets this program see.
+pub service Calls {
+    fn invoke(program: Account, metas: [Meta], data: [u8]) fails { Fault };
+    fn invoke_signed(program: Account, metas: [Meta], data: [u8], tag: [u8], seeds: Signer) fails { Fault };
+}
+
+priv fn call_with(program: Account, metas: [Meta], data: [u8], tag: [u8], seeds: Signer) needs { Cpi } fails { Fault } {
+    if !program.executable { fail .WrongProgram }
+    if metas.len() > 4 { fail .TooManyAccounts }
+    let flat: [u64; 8] = [0u64; 8]
+    for i in 0..metas.len() {
+        let m: Meta = metas[i]
+        let flags: u64 = (if m.writable { WRITABLE } else { 0u64 }) | (if m.signer { SIGNS } else { 0u64 })
+        flat[i * 2] = m.account.at
+        flat[i * 2 + 1] = flags
+    }
+    let failed: u64 = Cpi.call(program.at, flat[0..metas.len() * 2], data, tag, seeds.key_a, seeds.key_b, seeds.bump)
+    if failed != 0 { fail .CallFailed }
+}
+
+pub layer Calls.Live: Calls needs { Cpi } {
+    fn invoke(program: Account, metas: [Meta], data: [u8]) fails { Fault } {
+        call_with(program, metas, data, b"", PLAIN)?
+    }
+    fn invoke_signed(program: Account, metas: [Meta], data: [u8], tag: [u8], seeds: Signer) fails { Fault } {
+        call_with(program, metas, data, tag, seeds)?
+    }
+}

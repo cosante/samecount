@@ -1,0 +1,104 @@
+namespace bins
+
+// Swaps. Inside a bin the price is constant and P * x + y = L (LB eq. 2.2 and 4.5; Meteora "Bin
+// Liquidity" and "Swap Amounts"): output is rounded down, the input needed to empty a bin is rounded
+// up. The fee stays in the bin it was earned in and so belongs to that bin's shares.
+
+/// What one bin did with an offered input.
+@derive(Copy)
+pub struct Fill {
+    pub used: u64
+    pub out: u64
+    pub fee: u64
+    pub bin: Bin
+}
+
+/// Offers `amount` of one token to `bin`: X for Y when `x_for_y`.
+pub fn swap_bin(bin: Bin, amount: u64, rate: u64, x_for_y: bool) -> Fill fails { Fault, num.MathError } {
+    let reserve: u64 = if x_for_y { bin.y } else { bin.x }
+    // The input, without fee, that takes the whole reserve.
+    let needed: num.U256 = if x_for_y {
+        num.mul_div_up(num.from_u64(reserve), one_q64(), bin.price)?
+    } else {
+        num.mul_div_up(num.from_u64(reserve), bin.price, one_q64())?
+    }
+    let full: num.U256 = if needed.w[1] | needed.w[2] | needed.w[3] == 0 {
+        num.add(needed, fee_on_top(needed.w[0], rate)?)?
+    } else {
+        needed
+    }
+    let used: u64 = 0
+    let fee: u64 = 0
+    let out: u64 = 0
+    if !num.lt(num.from_u64(amount), full) {
+        used = full.w[0]
+        fee = used - needed.w[0]
+        out = reserve
+    } else {
+        used = amount
+        fee = fee_inside(amount, rate)?
+        let net: num.U256 = num.from_u64(amount - fee)
+        let got: num.U256 = if x_for_y {
+            num.mul_div_down(net, bin.price, one_q64())?
+        } else {
+            num.mul_div_down(net, one_q64(), bin.price)?
+        }
+        out = num.to_u64(got)?
+    }
+    let after: Bin = if x_for_y {
+        Bin { price: bin.price, x: add_u64(bin.x, used)?, y: bin.y - out, supply: bin.supply }
+    } else {
+        Bin { price: bin.price, x: bin.x - out, y: add_u64(bin.y, used)?, supply: bin.supply }
+    }
+    Fill { used: used, out: out, fee: fee, bin: after }
+}
+
+/// The result of a swap across bins. `used` can be less than offered when the window runs out.
+@derive(Copy)
+pub struct Trade {
+    pub used: u64
+    pub out: u64
+    pub fee: u64
+}
+
+/// Sells `amount` across bins, moving the active bin and the fee with it. Refuses a result under
+/// `min_out`; on any failure the caller drops the whole pool value (a chain reverts, a bot keeps its
+/// copy).
+pub fn swap(mut pool: Pool, x_for_y: bool, amount: u64, min_out: u64, now: u64) -> Trade fails { Fault, num.MathError } {
+    if amount == 0 { fail Fault.TooSmall }
+    refresh(mut pool.vol, pool.params, pool.active, now)
+    let left: u64 = amount
+    let out: u64 = 0
+    let fees: u64 = 0
+    loop {
+        accumulate(mut pool.vol, pool.params, pool.active)
+        let k: u64 = pool.active - pool.base
+        let reserve: u64 = if x_for_y { pool.bins[k].y } else { pool.bins[k].x }
+        if reserve > 0 {
+            let rate: u64 = total_rate(pool.params, pool.vol.va)?
+            let fill: Fill = swap_bin(pool.bins[k], left, rate, x_for_y)?
+            pool.bins[k] = fill.bin
+            left -= fill.used
+            out = add_u64(out, fill.out)?
+            fees = add_u64(fees, fill.fee)?
+        }
+        if left == 0 { break }
+        if x_for_y {
+            if k == 0 { break }
+            pool.active -= 1
+        } else {
+            if k + 1 == pool.count { break }
+            pool.active += 1
+        }
+    }
+    if out == 0 { fail Fault.TooSmall }
+    if out < min_out { fail Fault.Slippage }
+    Trade { used: amount - left, out: out, fee: fees }
+}
+
+/// What `swap` would do now, leaving the pool as it is. A bot asks this before it trades and gets the
+/// chain's number, because the chain runs this code.
+pub fn quote(pool: Pool, x_for_y: bool, amount: u64, now: u64) -> Trade fails { Fault, num.MathError } {
+    let copy: Pool = pool
+    swap(mut copy, x_for_y, amount, 0u64, now)?
+}

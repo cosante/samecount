@@ -1,0 +1,73 @@
+namespace maker
+
+// One record per second from three venues (data/fetch.py), and the fair price made of them.
+
+pub const RECORD: u64 = 40
+pub const VENUES: u64 = 3
+
+@derive(Copy)
+pub struct Tick {
+    pub t: u64
+    pub price: [u64; 3]    // micro-USDT per SOL, 0 = no trade in this second
+    pub buy: [u64; 3]      // taker volume, thousandths of a SOL
+    pub sell: [u64; 3]
+}
+
+pub fn tick_at(data: [u8], i: u64) -> Tick {
+    let at: u64 = i * RECORD
+    let price: [u64; 3] = [0u64; 3]
+    let buy: [u64; 3] = [0u64; 3]
+    let sell: [u64; 3] = [0u64; 3]
+    for v in 0..VENUES {
+        let base: u64 = at + 4 + v * 12
+        price[v] = std.bytes.load_u32_le(data, base).to_u64()
+        buy[v] = std.bytes.load_u32_le(data, base + 4).to_u64()
+        sell[v] = std.bytes.load_u32_le(data, base + 8).to_u64()
+    }
+    Tick { t: std.bytes.load_u32_le(data, at).to_u64(), price, buy, sell }
+}
+
+/// What the bot remembers of the venues. `seen[v]` is the second of the venue's last trade.
+@derive(Copy, Eq, Hash)
+pub struct Venues {
+    pub last: [u64; 3]
+    pub seen: [u64; 3]
+}
+
+pub const NO_VENUES: Venues = Venues { last: [0u64, 0u64, 0u64], seen: [0u64, 0u64, 0u64] }
+
+@derive(Copy)
+pub struct Fair {
+    pub price: u64     // median of the fresh venues, micro-USDT; 0 if none
+    pub fresh: u64     // venues that traded in the last `max_age` seconds
+    pub spread: u64    // highest minus lowest fresh venue, in pips (millionths) of the price
+}
+
+/// Takes the tick in and prices it. Median, not mean: one venue printing nonsense moves nothing
+/// when the other two agree.
+pub fn observe(mut v: Venues, tick: Tick, max_age: u64) -> Fair {
+    let p: [u64; 3] = [0u64; 3]
+    let n: u64 = 0
+    for i in 0..VENUES {
+        if tick.price[i] != 0 {
+            v.last[i] = tick.price[i]
+            v.seen[i] = tick.t
+        }
+        if v.last[i] != 0 && v.seen[i] <= tick.t && tick.t - v.seen[i] <= max_age {
+            p[n] = v.last[i]
+            n += 1
+        }
+    }
+    if n == 0 { return Fair { price: 0, fresh: 0, spread: 0 } }
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 && p[j - 1] > p[j] {
+            let held: u64 = p[j]
+            p[j] = p[j - 1]
+            p[j - 1] = held
+            j -= 1
+        }
+    }
+    let mid: u64 = if n == 2 { (p[0] + p[1]) / 2 } else { p[n / 2] }
+    Fair { price: mid, fresh: n, spread: (p[n - 1] - p[0]) * 1_000_000 / mid }
+}

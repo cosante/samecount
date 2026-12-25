@@ -1,0 +1,49 @@
+/* Samecount tokens. One accent: plum-magenta on white, pale pink on dark. Ratios are WCAG contrast. */
+@font-face { font-family: "Schibsted Grotesk"; src: url("fonts/SchibstedGrotesk.ttf") format("truetype"); font-weight: 400 900; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-Regular.ttf") format("truetype"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; src: url("fonts/IBMPlexMono-SemiBold.ttf") format("truetype"); font-weight: 600; font-display: swap; }
+
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --soft: #f9e8f3;       /* the lower half, hover, the current place */
+  --ink: #1c0b17;        /* 18.9 on bg, 16.1 on soft */
+  --muted: #5e4a58;      /* 8.1 on bg, 6.9 on soft */
+  --accent: #8a1c6b;     /* 8.5 on bg, 7.3 on soft */
+  --on-accent: #ffffff;  /* 8.5 on accent */
+  --line: #e8dde4;       /* dividers only, carries no information */
+  --edge: #8a7884;       /* control borders: 4.1 on bg, 3.5 on soft */
+  --bad: #b42309;        /* differences and refusals only: 6.6 on bg, 5.6 on soft */
+
+  --sans: "Schibsted Grotesk", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+  --t-small: 0.875rem;   /* 14, the smallest size for a fact or a footnote */
+  --t-body: 1rem;        /* 16 */
+  --t-large: 1.25rem;    /* 20 */
+  --t-title: 1.75rem;    /* 28, weight 800, tracking -0.02em */
+  --t-figure: clamp(1.75rem, 6.4vw, 5.5rem); /* mono 600, tracking -0.045em */
+  --leading: 1.5;
+
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px; --s8: 72px;
+  --r-control: 4px;
+
+  --fast: 120ms;               /* hover, press */
+  --move: 220ms;               /* value changes */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+  color-scheme: dark;
+  --bg: #180c15; --soft: #3a1a31; --ink: #fbf5f9; --muted: #c9b3c2;
+  --accent: #f2b8de; --on-accent: #3a0a2c; --line: #3d2435; --edge: #8f7386; --bad: #ff9466;
+  /* bg / soft: ink 17.7/14.2, muted 9.7/7.8, accent 11.5/9.2, bad 8.8/7.1, edge 4.5/3.6; on-accent 10.1 */
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #180c15; --soft: #3a1a31; --ink: #fbf5f9; --muted: #c9b3c2;
+  --accent: #f2b8de; --on-accent: #3a0a2c; --line: #3d2435; --edge: #8f7386; --bad: #ff9466;
+}
+
+@media (prefers-reduced-motion: reduce) { :root { --fast: 0ms; --move: 0ms; } }

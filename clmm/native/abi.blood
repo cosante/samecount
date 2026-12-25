@@ -1,0 +1,123 @@
+namespace native
+
+// The package as a C library, for the comparison with Raydium's code and for a bot: the same Blood
+// that the chain programs run. All arguments are 64-bit words; a u128 is two of them, low first.
+
+priv fn load(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+priv fn save(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// The pool's words at an address the caller owns (clmm.POOL_WORDS of them).
+pub layer Memory(base: u64): clmm.Store needs { std.Unsafe } {
+    fn get(i: u64) -> u64 {
+        assert i < clmm.POOL_WORDS
+        load(base + i * 8)
+    }
+    fn set(i: u64, value: u64) {
+        assert i < clmm.POOL_WORDS
+        save(base + i * 8, value)
+    }
+}
+
+priv fn arg(at: u64, i: u64) -> u64 needs { std.Unsafe } { load(at + i * 8) }
+
+priv fn arg128(at: u64, i: u64) -> num.U256 needs { std.Unsafe } {
+    num.U256 { w: [arg(at, i), arg(at, i + 1), 0u64, 0u64] }
+}
+
+priv fn argtick(at: u64, i: u64) -> i64 needs { std.Unsafe } { clmm.unpack_tick(arg(at, i)) }
+
+priv fn put(at: u64, i: u64, value: u64) needs { std.Unsafe } { save(at + i * 8, value) }
+
+priv fn put128(at: u64, i: u64, value: num.U256) needs { std.Unsafe } {
+    put(at, i, value.w[0])
+    put(at, i + 1, value.w[1])
+}
+
+priv fn math(op: u64, a: u64, out: u64) needs { std.Unsafe } fails { clmm.Fault } {
+    if op == 0 {
+        put128(out, 0, clmm.sqrt_price_at_tick(argtick(a, 0))?)
+    } else if op == 1 {
+        put(out, 0, clmm.pack_tick(clmm.tick_at_sqrt_price(arg128(a, 0))?))
+    } else if op == 2 {
+        let s = clmm.compute_swap(arg128(a, 0), arg128(a, 2), arg128(a, 4), arg(a, 6), arg(a, 7), arg(a, 8) != 0, arg(a, 9) != 0, arg(a, 10) != 0)?
+        put128(out, 0, s.price)
+        put(out, 2, s.amount_in)
+        put(out, 3, s.amount_out)
+        put(out, 4, s.fee)
+    } else if op == 3 {
+        put(out, 0, clmm.delta_amount_0(arg128(a, 0), arg128(a, 2), arg128(a, 4), arg(a, 6) != 0)?)
+    } else if op == 4 {
+        put(out, 0, clmm.delta_amount_1(arg128(a, 0), arg128(a, 2), arg128(a, 4), arg(a, 6) != 0)?)
+    } else if op == 5 {
+        let d = clmm.delta_amounts_for_swap(arg128(a, 0), arg128(a, 2), arg128(a, 4), arg(a, 6) != 0)?
+        put(out, 0, d.amount_in)
+        put(out, 1, d.amount_out)
+    } else if op == 6 {
+        put128(out, 0, clmm.next_price_from_input(arg128(a, 0), arg128(a, 2), arg(a, 4), arg(a, 5) != 0)?)
+    } else if op == 7 {
+        put128(out, 0, clmm.next_price_from_output(arg128(a, 0), arg128(a, 2), arg(a, 4), arg(a, 5) != 0)?)
+    } else if op == 8 {
+        put128(out, 0, clmm.liquidity_from_amounts(arg128(a, 0), arg128(a, 2), arg128(a, 4), arg(a, 6), arg(a, 7))?)
+    } else if op == 9 {
+        let d = clmm.delta_amounts(argtick(a, 0), arg128(a, 1), argtick(a, 3), argtick(a, 4), arg128(a, 5), arg(a, 7) != 0)?
+        put(out, 0, d.amount_0)
+        put(out, 1, d.amount_1)
+    } else {
+        fail .BadPool
+    }
+}
+
+priv fn pool_op(op: u64, a: u64, out: u64) needs { std.Unsafe, clmm.Store } fails { clmm.Fault } {
+    if op == 0 {
+        let config = clmm.Config { spacing: arg(a, 0), fee_rate: arg(a, 1), protocol_rate: arg(a, 2), fund_rate: arg(a, 3), fee_on: arg(a, 4) }
+        clmm.create(config, arg128(a, 5))?
+    } else if op == 1 {
+        let owner: [u64; 4] = [arg(a, 1), 0u64, 0u64, 0u64]
+        let d = clmm.open(arg(a, 0), owner, argtick(a, 2), argtick(a, 3), arg128(a, 4), arg(a, 6), arg(a, 7))?
+        put(out, 0, d.amount_0)
+        put(out, 1, d.amount_1)
+    } else if op == 2 {
+        let d = clmm.increase(arg(a, 0), arg128(a, 1), arg(a, 3), arg(a, 4))?
+        put(out, 0, d.amount_0)
+        put(out, 1, d.amount_1)
+    } else if op == 3 {
+        let p = clmm.decrease(arg(a, 0), arg128(a, 1), arg(a, 3), arg(a, 4))?
+        put(out, 0, p.principal.amount_0)
+        put(out, 1, p.principal.amount_1)
+        put(out, 2, p.fees.amount_0)
+        put(out, 3, p.fees.amount_1)
+    } else if op == 4 {
+        let r = clmm.exact_swap(arg(a, 0), arg128(a, 1), arg(a, 3) != 0, arg(a, 4) != 0)?
+        put(out, 0, r.amount_0)
+        put(out, 1, r.amount_1)
+        put(out, 2, r.fee)
+        put128(out, 3, r.price)
+        put128(out, 5, r.liquidity)
+        put(out, 7, clmm.pack_tick(r.tick))
+    } else {
+        fail .BadPool
+    }
+}
+
+/// Success. Not zero: a Blood library entry that traps returns zero to its C caller, so zero must
+/// not mean that the operation was done.
+const DONE: u64 = 1u64
+
+/// 1 when done, the number of the refusal, or 0 after a trap (blood_last_trap_code says which).
+@export("clmm_math")
+pub fn clmm_math(op: u64, args: u64, out: u64) -> u64 {
+    provide { std.Unsafe } {
+        try { math(op, args, out)?; DONE } catch { fault => fault.code() }
+    }
+}
+
+/// The same for one operation on a pool. On anything but 1 the caller restores the words.
+@export("clmm_op")
+pub fn clmm_op(pool: u64, op: u64, args: u64, out: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Memory(pool) } {
+            try { pool_op(op, args, out)?; DONE } catch { fault => fault.code() }
+        }
+    }
+}

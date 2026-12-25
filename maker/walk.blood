@@ -1,0 +1,111 @@
+namespace maker
+
+// Fill intensity from data, the parameter grids, and walk-forward: choose on three days, trade the
+// fourth, move one day on.
+
+pub const TRAIN: u64 = 3
+
+@derive(Copy)
+pub struct Intensity {
+    pub kinv: u64    // 1/k in pips
+    pub a_e6: u64    // A per second, scaled by 1e6
+}
+
+priv const NEAR: u64 = 100
+priv const FAR: u64 = 400
+
+/// Fits A*exp(-k*distance) to how often the fair price moves at least `NEAR` and `FAR` pips in one
+/// second, both directions together. Only ever given days before the ones traded.
+pub fn calibrate(days: Vec<Vec<u8>>, first: u64, count: u64) -> Intensity {
+    let near: u64 = 0
+    let far: u64 = 0
+    let seconds: u64 = 0
+    for d in first..first + count {
+        let data: [u8] = days[d]
+        let market: Venues = NO_VENUES
+        let last: u64 = 0
+        for i in 0..data.len() / RECORD {
+            let fair: Fair = observe(mut market, tick_at(data, i), 15)
+            if fair.price == 0 { continue }
+            if last != 0 {
+                let diff: u64 = if fair.price > last { fair.price - last } else { last - fair.price }
+                let pips: u64 = diff * 1_000_000 / last
+                if pips >= NEAR { near += 1 }
+                if pips >= FAR { far += 1 }
+                seconds += 1
+            }
+            last = fair.price
+        }
+    }
+    if far == 0 || near <= far || seconds == 0 { return Intensity { kinv: 200, a_e6: 100_000 } }
+    let ratio: u64 = ln_e9(near * E9 / far)
+    let kinv: u64 = (FAR - NEAR) * E9 / ratio
+    if kinv == 0 { return Intensity { kinv: 200, a_e6: 100_000 } }
+    // one side gets half of the moves
+    let rate_e6: u64 = near * 1_000_000 / seconds / 2
+    Intensity { kinv, a_e6: rate_e6 * exp_e9(NEAR * E9 / kinv) / E9 }
+}
+
+pub fn base_config(fit: Intensity, latency: u64) -> Config {
+    Config { strategy: FIXED, g: 10_000, kinv: fit.kinv, a_e6: fit.a_e6, tau: 30, half: 500, width: 500,
+             lot: 1_000_000_000, q_max: 4, requote: 200, floor_milli: 2000, latency, max_age: 15,
+             max_spread: 3000, max_vol: 2000, max_loss: 100_000_000, cooldown: 30 }
+}
+
+/// The settings tried for one strategy. Small on purpose: the more tried, the more the winner is luck.
+pub fn grid(strategy: u64, base: Config) -> Vec<Config> {
+    let out: Vec<Config> = []
+    if strategy == PASSIVE {
+        out.push(Config { strategy, ..base })
+        return out
+    }
+    let widths: [u64; 2] = [200u64, 1000u64]
+    let moves: [u64; 2] = [150u64, 600u64]
+    for w in 0..2u64 {
+        for m in 0..2u64 {
+            let c: Config = Config { strategy, width: widths[w], requote: moves[m], ..base }
+            if strategy == FIXED {
+                let halves: [u64; 4] = [300u64, 700u64, 1500u64, 4000u64]
+                for h in 0..4u64 { out.push(Config { half: halves[h], ..c }) }
+            } else if strategy == AS {
+                let gs: [u64; 3] = [1000u64, 10_000u64, 100_000u64]
+                let taus: [u64; 2] = [10u64, 100u64]
+                for g in 0..3u64 {
+                    for t in 0..2u64 { out.push(Config { g: gs[g], tau: taus[t], ..c }) }
+                }
+            } else if strategy == GLFT {
+                let gs: [u64; 3] = [1000u64, 10_000u64, 100_000u64]
+                let times: [u64; 2] = [1u64, 4u64]
+                for g in 0..3u64 {
+                    for k in 0..2u64 { out.push(Config { g: gs[g], kinv: base.kinv * times[k], ..c }) }
+                }
+            } else {
+                let gs: [u64; 2] = [10_000u64, 100_000u64]
+                let floors: [u64; 3] = [2000u64, 5000u64, 10_000u64]
+                for g in 0..2u64 {
+                    for f in 0..3u64 { out.push(Config { g: gs[g], floor_milli: floors[f], ..c }) }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn name_of(strategy: u64) -> str {
+    match strategy {
+        FIXED => "fixed",
+        AS => "avellaneda-stoikov",
+        GLFT => "glft",
+        FLOOR => "glft+floor",
+        _ => "passive-wide",
+    }
+}
+
+/// micro-USDC as dollars with two decimals.
+pub fn usd(x: i64) -> str {
+    let sign: str = if x < 0 { "-" } else { "" }
+    let v: u64 = (if x < 0 { -x } else { x }).to_u64()
+    let cents: u64 = (v + 5_000) / 10_000
+    let pad: str = if cents % 100 < 10 { "0" } else { "" }
+    "$sign${cents / 100}.$pad${cents % 100}"
+}

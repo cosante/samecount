@@ -1,0 +1,82 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm),
+// programs/amm/src/libraries/swap_math.rs: compute_swap. Changed: written in Blood; the two cases
+// of "can the step reach its target" are one struct and a flag.
+
+/// Fees are in millionths.
+pub const FEE_DENOMINATOR: u64 = 1_000_000u64
+
+@derive(Copy)
+pub struct Step {
+    pub price: num.U256
+    pub amount_in: u64
+    pub amount_out: u64
+    pub fee: u64
+}
+
+/// One swap step, from `price` towards `target` with `remaining` of the amount the trader fixed
+/// (the input when `base_input`, else the output).
+pub fn compute_swap(price: num.U256, target: num.U256, liquidity: num.U256, remaining: u64, fee_rate: u64, base_input: bool, zero_for_one: bool, fee_on_input: bool) -> Step fails { Fault } {
+    if fee_rate >= FEE_DENOMINATOR { fail .Overflow }
+    let for_price: u64 = if base_input {
+        if fee_on_input { part(remaining, FEE_DENOMINATOR - fee_rate, FEE_DENOMINATOR)? } else { remaining }
+    } else if fee_on_input {
+        remaining
+    } else {
+        part_up(remaining, FEE_DENOMINATOR, FEE_DENOMINATOR - fee_rate)?
+    }
+
+    let reaches: bool = false
+    let whole: InOut = InOut { amount_in: 0u64, amount_out: 0u64 }
+    try {
+        whole = delta_amounts_for_swap(target, price, liquidity, zero_for_one)?
+        reaches = for_price >= (if base_input { whole.amount_in } else { whole.amount_out })
+    } catch {
+        Fault.TokenOverflow => { reaches = false }
+        other => fail other
+    }
+
+    let next: num.U256 = target
+    let amounts: InOut = whole
+    if !reaches {
+        next = if base_input {
+            next_price_from_input(price, liquidity, for_price, zero_for_one)?
+        } else {
+            next_price_from_output(price, liquidity, for_price, zero_for_one)?
+        }
+        amounts = delta_amounts_for_swap(next, price, liquidity, zero_for_one)?
+    }
+    if zero_for_one {
+        if num.lt(next, target) { fail .PriceRange }
+    } else {
+        if num.lt(target, next) { fail .PriceRange }
+    }
+
+    let amount_in: u64 = amounts.amount_in
+    let amount_out: u64 = amounts.amount_out
+    let fee: u64 = 0
+    let short: bool = next != target
+    if base_input {
+        if fee_on_input {
+            fee = if short { minus(remaining, amount_in)? } else { part_up(amount_in, fee_rate, FEE_DENOMINATOR - fee_rate)? }
+        } else {
+            fee = part_up(amount_out, fee_rate, FEE_DENOMINATOR)?
+            amount_out = minus(amount_out, fee)?
+            if short { amount_in = remaining }
+        }
+    } else if fee_on_input {
+        if amount_out > remaining { amount_out = remaining }
+        fee = part_up(amount_in, fee_rate, FEE_DENOMINATOR - fee_rate)?
+    } else {
+        fee = part_up(amount_out, fee_rate, FEE_DENOMINATOR)?
+        let net: u64 = minus(amount_out, fee)?
+        if net > remaining {
+            fee = minus(amount_out, remaining)?
+            amount_out = remaining
+        } else {
+            amount_out = net
+        }
+    }
+    Step { price: next, amount_in, amount_out, fee }
+}

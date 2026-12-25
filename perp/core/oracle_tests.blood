@@ -1,0 +1,9 @@
+namespace perp
+
+test "a stable feed's tripled staleness limit saturates as upstream's does, it does not trap" {
+    let o: Oracle = Oracle { price: 1000000i64, conf: 0u64, delay: 5i64, has_points: true, twap: 1000000i64, twap5: 1000000i64, stable: true }
+    let high: Guard = Guard { slots_stale_amm: 10i64, slots_stale_margin: std.i64.MAX, conf_max: 20000u64, too_volatile_ratio: 5i64 }
+    assert validity(o, high, 1u64, 0i64, 0i64)? == .StaleForAmm
+    let low: Guard = Guard { slots_stale_amm: 10i64, slots_stale_margin: std.i64.MIN, conf_max: 20000u64, too_volatile_ratio: 5i64 }
+    assert validity(o, low, 1u64, 0i64, 0i64)? == .StaleForMargin
+}

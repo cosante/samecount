@@ -1,0 +1,118 @@
+namespace sol
+
+/// A 32-byte public key as four little-endian words.
+@derive(Copy, Eq)
+pub struct Key {
+    pub w: [u64; 4]
+}
+
+/// One account of the transaction, read in place from Solana's input buffer. Nothing is copied but
+/// the keys. Only `parse` can make one, so holding it means the runtime passed it in.
+@derive(Copy)
+pub struct Account {
+    priv at: u64
+    pub key: Key
+    pub owner: Key
+    pub signer: bool
+    pub writable: bool
+    pub executable: bool
+    pub data_len: u64
+}
+
+pub const MAX_ACCOUNTS: u64 = 10
+pub const MAX_ARGS: u64 = 64
+/// Room for account data to grow (10 KiB), serialized after the data.
+const GROWTH: u64 = 10240
+
+pub const SYSTEM_PROGRAM: Key = Key { w: [0u64, 0u64, 0u64, 0u64] }
+pub const TOKEN_PROGRAM: Key = Key { w: [0x93a1_65d7_e1f6_dd06, 0xac79_ebce_46e1_cbd9, 0x9137_5b5f_ed85_b41c, 0xa900_ff7e_85f5_8c3a] }
+
+/// Why an instruction is refused. `code` is the number the transaction reports.
+@derive(Copy, Eq)
+pub enum Fault {
+    NotEnoughAccounts
+    TooManyAccounts
+    DuplicateAccount
+    ShortInstruction
+    UnknownInstruction
+    MissingSignature
+    NotWritable
+    WrongOwner
+    ShortAccountData
+    WrongAccount
+    WrongProgram
+    Insufficient
+    Overflow
+    AlreadyInUse
+    CallFailed
+}
+
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .NotEnoughAccounts => 100
+        .TooManyAccounts => 101
+        .DuplicateAccount => 102
+        .ShortInstruction => 103
+        .UnknownInstruction => 104
+        .MissingSignature => 105
+        .NotWritable => 106
+        .WrongOwner => 107
+        .ShortAccountData => 108
+        .WrongAccount => 109
+        .WrongProgram => 110
+        .Insufficient => 111
+        .Overflow => 112
+        .AlreadyInUse => 113
+        .CallFailed => 114
+    }
+}
+
+/// The parsed input: the accounts, the first 64 bytes of the instruction data and the program's key.
+@derive(Copy)
+pub struct Context {
+    priv accounts: [Account; 10]
+    pub count: u64
+    pub data_len: u64
+    priv args: [u8; 64]
+    priv program_at: u64
+    pub program: Key
+}
+
+pub fn Context.account(c: Context, i: u64) -> Account fails { Fault } {
+    if i >= c.count { fail .NotEnoughAccounts }
+    c.accounts[i]
+}
+
+/// Byte `at` of the instruction data.
+pub fn Context.u8(c: Context, at: u64) -> u8 fails { Fault } {
+    if at >= c.data_len || at >= MAX_ARGS { fail .ShortInstruction }
+    c.args[at]
+}
+
+/// Little-endian u64 at byte `at` of the instruction data.
+pub fn Context.u64(c: Context, at: u64) -> u64 fails { Fault } {
+    if at > MAX_ARGS - 8 || at + 8 > c.data_len { fail .ShortInstruction }
+    let v: u64 = 0
+    for i in 0..8u64 { v |= c.args[at + i].to_u64() << (i * 8) }
+    v
+}
+
+pub fn require_signer(a: Account) fails { Fault } {
+    if !a.signer { fail .MissingSignature }
+}
+
+pub fn require_writable(a: Account) fails { Fault } {
+    if !a.writable { fail .NotWritable }
+}
+
+pub fn require_owner(a: Account, owner: Key) fails { Fault } {
+    if a.owner != owner { fail .WrongOwner }
+}
+
+pub fn require_key(a: Account, key: Key) fails { Fault } {
+    if a.key != key { fail .WrongAccount }
+}
+
+pub fn require_data(a: Account, len: u64) fails { Fault } {
+    if a.data_len < len { fail .ShortAccountData }
+}

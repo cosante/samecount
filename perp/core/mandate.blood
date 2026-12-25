@@ -1,0 +1,131 @@
+namespace perp
+
+// What a trading agent's key may do, checked in the same transaction as the trade, and the amount a
+// thief holding that key can hand to a counterparty. New here: nothing of this comes from upstream.
+//
+// The bound. Every fill by the key is within `band` of the oracle price V and counts its notional
+// (rounded up) plus `rounding_charge` against `daily_limit`. For a buy at p <= V(1+b) the money given
+// away against V is (p - V)q <= pqb; for a sell at p >= V(1-b) it is (V - p)q <= pqb/(1-b). The account
+// books whole units, a buy up and a sale down, which gives away less than one unit more; the charge of
+// ceil((1-b)/b) units is what that unit costs at the band. Summed over the fills of one UTC day the loss
+// is at most daily_limit * b / (1 - b). It holds for any price path, any order of fills and any
+// counterparty, for a venue that rounds a fill by less than one unit. It is per UTC day: two days' worth can go within seconds around midnight.
+//
+// Not covered: the market moving on positions the thief opens (at most `max_position` of value per
+// market), funding on them, and liquidation fees after such a move. The oracle is trusted.
+
+const DAY: u64 = 86400u64
+const BPS: u64 = 10000u64
+pub const MAX_BAND_BPS: u64 = 1000u64
+
+@derive(Copy)
+pub struct Mandate {
+    /// Bit i allows market i.
+    pub markets: u64
+    pub expiry: u64
+    pub band_bps: u64
+    /// Notional the key may fill in one UTC day, quote units.
+    pub daily_limit: u64
+    pub used: u64
+    pub day: u64
+    /// Largest position value per market the key may build, quote units.
+    pub max_position: u64
+    /// Collateral below which the key may only reduce.
+    pub floor: W
+}
+
+/// Why the key was refused.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    Expired
+    Market
+    Price
+    DailyLimit
+    Position
+    Floor
+    Margin
+    StaleOracle
+    Terms
+}
+
+pub struct Fill {
+    pub market: u64
+    pub buy: bool
+    pub base: u64
+    pub price: i64
+}
+
+/// What a fill takes from the day's limit on top of its notional: without it a fill worth a fraction of
+/// a unit, booked as a whole one, would give away the difference for almost no use of the limit.
+pub fn rounding_charge(band_bps: u64) -> W fails { Refusal } { div_ceil(u(BPS - band_bps), u(band_bps))? }
+
+/// The most one UTC day of fills can give a counterparty against the oracle price, rounded up.
+pub fn worst_day_loss(band_bps: u64, daily_limit: u64) -> W fails { Refusal } {
+    if band_bps >= BPS { fail .Invalid }
+    div_ceil(mul(u(daily_limit), u(band_bps))?, u(BPS - band_bps))?
+}
+
+/// The same over every day the mandate still has, today included.
+pub fn worst_loss_until_expiry(m: Mandate, now: u64) -> W fails { Refusal } {
+    if now >= m.expiry { return W0 }
+    let days: u64 = (m.expiry - 1) / DAY - now / DAY + 1
+    mul(worst_day_loss(m.band_bps, m.daily_limit)?, u(days))?
+}
+
+pub fn grant(equity: W, markets: u64, expiry: u64, band_bps: u64, daily_limit: u64, max_loss: u64, max_position: u64, now: u64) -> Mandate fails { Refused, Refusal } {
+    if band_bps == 0 || band_bps > MAX_BAND_BPS || expiry <= now || markets == 0 { fail Refused.Terms }
+    Mandate {
+        markets: markets, expiry: expiry, band_bps: band_bps, daily_limit: daily_limit, used: 0u64, day: now / DAY,
+        max_position: max_position, floor: isub(equity, u(max_loss))?,
+    }
+}
+
+/// Smaller and on the same side, or flat. Turning long into short is not a reduction.
+pub fn reduces(before: i64, after: i64) -> bool {
+    after == 0 || (before > 0 && after > 0 && after < before) || (before < 0 && after < 0 && after > before)
+}
+
+/// The account at one requirement, before and after the fill.
+pub struct Change {
+    pub base_before: i64
+    pub base_after: i64
+    pub initial_after: Account
+    pub maintenance_before: Account
+    pub maintenance_after: Account
+}
+
+/// Refuses the fill or returns the mandate with the day's use counted. The caller writes nothing
+/// unless this returns, so a refusal leaves no trace.
+pub fn check_fill(m: Mandate, f: Fill, oracle: i64, oracle_fresh: bool, c: Change, now: u64) -> Mandate fails { Refused, Refusal } {
+    if now >= m.expiry { fail Refused.Expired }
+    if f.market >= 64 || m.markets & (1u64 << f.market) == 0 { fail Refused.Market }
+    if !oracle_fresh || oracle <= 0 { fail Refused.StaleOracle }
+    if f.price <= 0 || f.base == 0 { fail Refused.Price }
+    let at: W = mul(i(f.price), u(BPS))?
+    if lt(at, mul(i(oracle), u(BPS - m.band_bps))?) || gt(at, mul(i(oracle), u(BPS + m.band_bps))?) { fail Refused.Price }
+
+    let notional: W = div_ceil(mul(u(f.base), i(f.price))?, u(1000000000))?
+    let today: u64 = now / DAY
+    let out: Mandate = m
+    // The counter restarts on a later day only; a clock that steps back cannot refill it.
+    if today > out.day {
+        out.day = today
+        out.used = 0u64
+    }
+    let used: W = add(u(out.used), add(notional, rounding_charge(m.band_bps)?)?)?
+    if gt(used, u(out.daily_limit)) { fail Refused.DailyLimit }
+    out.used = to_u64(used)?
+
+    let smaller: bool = reduces(c.base_before, c.base_after)
+    if !smaller {
+        if gt(base_value(i(c.base_after), oracle)?, u(out.max_position)) { fail Refused.Position }
+        if lt(c.maintenance_after.total_collateral, out.floor) { fail Refused.Floor }
+        if !c.initial_after.meets_requirement() { fail Refused.Margin }
+    } else if !c.initial_after.meets_requirement() {
+        // Under initial margin a reduction must leave collateral and not move closer to liquidation.
+        let before: W = isub(c.maintenance_before.total_collateral, c.maintenance_before.requirement)?
+        let after: W = isub(c.maintenance_after.total_collateral, c.maintenance_after.requirement)?
+        if c.maintenance_after.total_collateral.neg || lt(after, before) { fail Refused.Margin }
+    }
+    out
+}

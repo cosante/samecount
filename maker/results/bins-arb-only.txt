@@ -1,0 +1,17 @@
+world: venue bins, latency 1s, share 0 ppm, fee 400 ppm, tx 2000 micro-USDC, capital $10000 restarted every day
+fill intensity from the first 3 days: 1/k = 81 pips, A = 391544 e-6/s
+
+== fixed: 16 settings, chosen on 3 days, traded on the next
+day 4 [g=10000 half=700 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 99.26  vs-hold -12.96  fees 2.40  tx 219 (0.44)  arb-vol 6002.46  other-vol 0.00  drawdown 122.53  stops 1
+day 5 [g=10000 half=1500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 42.93  vs-hold 90.02  fees 9.09  tx 2060 (4.12)  arb-vol 22730.98  other-vol 0.00  drawdown 81.35  stops 0
+day 6 [g=10000 half=1500 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day 63.57  vs-hold 39.38  fees 2.30  tx 876 (1.75)  arb-vol 5757.66  other-vol 0.00  drawdown 142.34  stops 1
+day 7 [g=10000 half=700 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 65.38  vs-hold 71.51  fees 2.20  tx 325 (0.65)  arb-vol 5502.52  other-vol 0.00  drawdown 133.21  stops 1
+day 8 [g=10000 half=700 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day 91.92  vs-hold -166.25  fees 2.00  tx 212 (0.42)  arb-vol 5003.53  other-vol 0.00  drawdown 402.88  stops 1
+day 9 [g=10000 half=4000 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day -3.96  vs-hold -3.76  fees 0.00  tx 1879 (3.76)  arb-vol 0.00  other-vol 0.00  drawdown 3.76  stops 0
+day 10 [g=10000 half=4000 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day -3.85  vs-hold -3.41  fees 0.00  tx 1704 (3.41)  arb-vol 0.00  other-vol 0.00  drawdown 3.41  stops 0
+day 11 [g=10000 half=4000 width=200 requote=600 tau=30 1/k=81 floor=2000] train/day -3.61  vs-hold -12.46  fees 0.40  tx 1857 (3.71)  arb-vol 1000.00  other-vol 0.00  drawdown 37.71  stops 0
+day 12 [g=10000 half=4000 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -5.09  vs-hold -2.95  fees 0.10  tx 1473 (2.95)  arb-vol 251.07  other-vol 0.00  drawdown 2.95  stops 0
+day 13 [g=10000 half=4000 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -4.82  vs-hold -5.22  fees 0.10  tx 2606 (5.21)  arb-vol 251.03  other-vol 0.00  drawdown 5.22  stops 0
+day 14 [g=10000 half=4000 width=1000 requote=600 tau=30 1/k=81 floor=2000] train/day -5.42  vs-hold -4.08  fees 0.00  tx 2040 (4.08)  arb-vol 0.00  other-vol 0.00  drawdown 4.08  stops 0
+TOTAL fixed  vs-hold -10.18  fees 18.60  tx 15251 (30.50)  arb-vol 46499.25  other-vol 0.00  drawdown 402.88  stops 4
+RESULT fixed: out-of-sample -10.18 over 11 days, 3 days positive; in training it showed 30.57 a day; best single setting in hindsight -45.96

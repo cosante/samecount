@@ -1,0 +1,5 @@
+compute units, whole program (entry, one mul_div, exit)
+  divide by zero (product, then refused): 211
+  64 x 64 / 64 bit:   418
+  u64::MAX operands:  1271
+  192 x 128 / 128 bit: 3875

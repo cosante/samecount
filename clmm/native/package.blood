@@ -1,0 +1,11 @@
+Package {
+    name: "native"
+    entry: "native.main"
+    ffi: Ffi {
+        symbols: ["clmm_math", "clmm_op"]
+    }
+    deps: [
+        Dep { name: "clmm", source: .Path { path: "../core" } },
+        Dep { name: "num", source: .Path { path: "../../num" } }
+    ]
+}

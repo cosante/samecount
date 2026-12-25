@@ -1,0 +1,21 @@
+[package]
+name = "perp-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+uint = "0.9"
+num-integer = "0.1"
+num-traits = "0.2"
+
+[features]
+default = ["drift-rs"]
+drift-rs = []
+
+[profile.release]
+overflow-checks = true
+panic = "unwind"
+debug = false
+
+[workspace]

@@ -1,0 +1,6 @@
+Package {
+    name: "stylus"
+    ffi: Ffi {
+        symbols: ["vm_hooks__*"]
+    }
+}

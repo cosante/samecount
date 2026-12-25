@@ -1,0 +1,18 @@
+namespace heap
+
+priv fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+/// Allocates as many words as the instruction data says, fills them and checks the sum.
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        let n: u64 = word(input + 16)
+        provide { std.mem.Arena } {
+            let xs = std.slice.new<u64>(n, 3u64)
+            let more = std.slice.new<u64>(n, 4u64)
+            let total: u64 = 0
+            for i in 0..n { total += xs[i] + more[i] }
+            if total == 7 * n { 0u64 } else { 1u64 }
+        }
+    }
+}

@@ -1,0 +1,240 @@
+namespace venue
+
+// One account of a perpetuals venue as fixed words, and what each caller may do to it. The Stylus
+// contract, the Solana program and a bot run exactly this; each chain only says who is calling, loads
+// the words and stores them. Quote money is 10^-6, base 10^-9, prices 10^-6.
+//
+// Not here: token custody (the deposit is a credit the owner sets), matching, the other side of a fill,
+// funding cranks and liquidation by a third party.
+
+pub const WORDS: u64 = 28
+pub const MARKETS: u64 = 2
+/// Seconds after which a price is too old to fill against.
+pub const MAX_AGE: u64 = 60
+
+// Word offsets.
+const DEPOSIT: u64 = 0
+const MARKET: u64 = 1
+const MARKET_WORDS: u64 = 7
+const PRICE: u64 = 0
+const PRICE_TIME: u64 = 1
+const RATIO_INITIAL: u64 = 2
+const RATIO_MAINTENANCE: u64 = 3
+const BASE: u64 = 4
+const QUOTE: u64 = 5
+// MANDATE: markets, expiry, band, limit, used, day, max position, floor sign, floor size.
+const MANDATE: u64 = 15
+
+/// Who the chain says is calling.
+@derive(Copy, Eq)
+pub enum Who {
+    Owner
+    Agent
+    Oracle
+}
+
+pub const OP_DEPOSIT: u64 = 0
+pub const OP_MARKET: u64 = 1
+pub const OP_PRICE: u64 = 2
+pub const OP_GRANT: u64 = 3
+pub const OP_REVOKE: u64 = 4
+pub const OP_FILL: u64 = 5
+pub const OP_WITHDRAW: u64 = 6
+
+/// Refusal numbers, the same on both chains.
+pub const NOT_ALLOWED: u64 = 1
+pub const BAD_INPUT: u64 = 2
+pub const MATHS: u64 = 3
+pub const EXPIRED: u64 = 10
+pub const MARKET_NOT_ALLOWED: u64 = 11
+pub const PRICE_OUTSIDE_BAND: u64 = 12
+pub const DAILY_LIMIT: u64 = 13
+pub const POSITION_TOO_LARGE: u64 = 14
+pub const BELOW_FLOOR: u64 = 15
+pub const MARGIN: u64 = 16
+pub const STALE_ORACLE: u64 = 17
+pub const BAD_TERMS: u64 = 18
+
+pub struct Denied {
+    pub code: u64
+}
+
+priv fn market_at(s: [u64], m: u64) -> perp.PerpMarket {
+    let at: u64 = MARKET + m * MARKET_WORDS
+    let price: i64 = s[at + PRICE].to_i64()
+    perp.PerpMarket {
+        settlement: false, expiry_price: 0i64, tier: 0u64,
+        margin_ratio_initial: s[at + RATIO_INITIAL], margin_ratio_maintenance: s[at + RATIO_MAINTENANCE], imf_factor: 0u64,
+        unrealized_initial_weight: 10000u64, unrealized_maintenance_weight: 10000u64, unrealized_imf_factor: 0u64,
+        unrealized_max_imbalance: 0u64, net_user_pnl: 0i64, cumulative_funding_long: 0i64, cumulative_funding_short: 0i64,
+        liquidator_fee: 0u64, if_liquidation_fee: 0u64, step_size: 1u64, delay_override: 0i64, low_risk_delay_override: 0i64,
+        oracle: perp.Oracle { price: price, conf: 0u64, delay: 0i64, has_points: true, twap: price, twap5: price, stable: false },
+    }
+}
+
+priv fn quote_market() -> perp.SpotMarket {
+    perp.SpotMarket {
+        index: 0u64, decimals: 6u64, initial_asset_weight: 10000u64, maintenance_asset_weight: 10000u64,
+        initial_liability_weight: 10000u64, maintenance_liability_weight: 10000u64, imf_factor: 0u64, scale_initial_start: 0u64,
+        deposit_balance: 0u64, cumulative_deposit_interest: 10000000000u64, cumulative_borrow_interest: 10000000000u64, tier: 0u64,
+        oracle: perp.Oracle { price: 1000000i64, conf: 0u64, delay: 0i64, has_points: true, twap: 1000000i64, twap5: 1000000i64, stable: true },
+    }
+}
+
+priv fn position_at(s: [u64], m: u64) -> perp.PerpPosition {
+    let at: u64 = MARKET + m * MARKET_WORDS
+    perp.PerpPosition { base: s[at + BASE].to_i64(), quote: s[at + QUOTE].to_i64(), ..perp.PERP_EMPTY }
+}
+
+/// The account's collateral and requirement.
+pub fn account_of(s: [u64], kind: perp.MarginType) -> perp.Account fails { perp.Refusal } {
+    let a: perp.Account = perp.open_account(perp.ask(kind))
+    // The quote balance is held scaled by 1000, which is token units at the fixed interest of 1.
+    if s[DEPOSIT] > std.u64.MAX / 1000 { fail .Math }
+    perp.add_spot(mut a, quote_market(), perp.SpotPosition { scaled_balance: s[DEPOSIT] * 1000, ..perp.SPOT_EMPTY }, perp.GUARD)?
+    for m in 0..MARKETS { perp.add_perp(mut a, market_at(s, m), quote_market(), position_at(s, m), perp.GUARD)? }
+    a
+}
+
+pub fn mandate_of(s: [u64]) -> perp.Mandate {
+    perp.Mandate {
+        markets: s[MANDATE], expiry: s[MANDATE + 1], band_bps: s[MANDATE + 2], daily_limit: s[MANDATE + 3], used: s[MANDATE + 4],
+        day: s[MANDATE + 5], max_position: s[MANDATE + 6], floor: perp.W { neg: s[MANDATE + 7] != 0, hi: 0u64, lo: s[MANDATE + 8] },
+    }
+}
+
+priv fn put_mandate(mut s: [u64], m: perp.Mandate) fails { perp.Refusal } {
+    s[MANDATE] = m.markets
+    s[MANDATE + 1] = m.expiry
+    s[MANDATE + 2] = m.band_bps
+    s[MANDATE + 3] = m.daily_limit
+    s[MANDATE + 4] = m.used
+    s[MANDATE + 5] = m.day
+    s[MANDATE + 6] = m.max_position
+    s[MANDATE + 7] = if m.floor.neg { 1u64 } else { 0u64 }
+    if m.floor.hi != 0 { fail .Math }
+    s[MANDATE + 8] = m.floor.lo
+}
+
+priv fn fresh_at(s: [u64], m: u64, now: u64) -> bool {
+    let set: u64 = s[MARKET + m * MARKET_WORDS + PRICE_TIME]
+    now >= set && now - set <= MAX_AGE
+}
+
+/// What a fill does to the account: the base moves and the quote pays for it.
+priv fn trade(mut s: [u64], market: u64, buy: bool, base: u64, price: i64) fails { perp.Refusal } {
+    let at: u64 = MARKET + market * MARKET_WORDS
+    // Money rounds against the account: a buy pays up, a sale receives down.
+    let cost: perp.W = if buy {
+        perp.div_ceil(perp.mul(perp.u(base), perp.i(price))?, perp.u(1000000000))?
+    } else {
+        perp.div(perp.mul(perp.u(base), perp.i(price))?, perp.u(1000000000))?
+    }
+    let size: perp.W = perp.u(base)
+    let position: perp.W = perp.i(s[at + BASE].to_i64())
+    let quote: perp.W = perp.i(s[at + QUOTE].to_i64())
+    let new_base: perp.W = if buy { perp.add(position, size)? } else { perp.sub(position, size)? }
+    let new_quote: perp.W = if buy { perp.sub(quote, cost)? } else { perp.add(quote, cost)? }
+    s[at + BASE] = bits(perp.to_i64(new_base)?)
+    s[at + QUOTE] = bits(perp.to_i64(new_quote)?)
+}
+
+/// Two's complement words for signed values.
+@overflow(wrap)
+priv fn bits(v: i64) -> u64 { v.to_u64() }
+
+priv fn fill(mut s: [u64], who: Who, market: u64, buy: bool, base: u64, price: i64, now: u64) fails { perp.Refused, perp.Refusal, Denied } {
+    if who == .Oracle { fail Denied { code: NOT_ALLOWED } }
+    if market >= MARKETS || base == 0 || price <= 0 { fail Denied { code: BAD_INPUT } }
+    let at: u64 = MARKET + market * MARKET_WORDS
+    // A market the owner gave no ratios would have no requirement at all.
+    if s[at + RATIO_MAINTENANCE] == 0 { fail Denied { code: BAD_INPUT } }
+    let oracle: i64 = s[at + PRICE].to_i64()
+    let fresh: bool = fresh_at(s, market, now)
+    let before_base: i64 = s[at + BASE].to_i64()
+    let before: perp.Account = account_of(s, .Maintenance)?
+    trade(mut s, market, buy, base, price)?
+    let initial: perp.Account = account_of(s, .Initial)?
+    let after: perp.Account = account_of(s, .Maintenance)?
+    let change: perp.Change = perp.Change {
+        base_before: before_base, base_after: s[at + BASE].to_i64(), initial_after: initial,
+        maintenance_before: before, maintenance_after: after,
+    }
+    if who == .Agent {
+        let f: perp.Fill = perp.Fill { market: market, buy: buy, base: base, price: price }
+        put_mandate(mut s, perp.check_fill(mandate_of(s), f, oracle, fresh, change, now)?)?
+    } else {
+        // The owner answers only to margin.
+        if !fresh { fail Denied { code: STALE_ORACLE } }
+        if !initial.meets_requirement() && !perp.reduces(change.base_before, change.base_after) { fail Denied { code: MARGIN } }
+    }
+}
+
+priv fn need(who: Who, wanted: Who) fails { Denied } {
+    if who != wanted { fail Denied { code: NOT_ALLOWED } }
+}
+
+priv fn act(mut s: [u64], who: Who, op: u64, a: [u64], now: u64) fails { perp.Refused, perp.Refusal, Denied } {
+    if op == OP_FILL {
+        fill(mut s, who, a[0], a[1] != 0, a[2], a[3].to_i64(), now)?
+    } else if op == OP_PRICE {
+        need(who, .Oracle)?
+        if a[0] >= MARKETS || a[1].to_i64() <= 0 { fail Denied { code: BAD_INPUT } }
+        let at: u64 = MARKET + a[0] * MARKET_WORDS
+        s[at + PRICE] = a[1]
+        s[at + PRICE_TIME] = now
+    } else if op == OP_DEPOSIT {
+        need(who, .Owner)?
+        if a[0] > std.u64.MAX / 1000 - s[DEPOSIT] { fail Denied { code: BAD_INPUT } }
+        s[DEPOSIT] += a[0]
+    } else if op == OP_MARKET {
+        need(who, .Owner)?
+        if a[0] >= MARKETS || a[2] == 0 || a[2] > a[1] || a[1] > 10000 { fail Denied { code: BAD_INPUT } }
+        let at: u64 = MARKET + a[0] * MARKET_WORDS
+        // Ratios are fixed once a position is open.
+        if s[at + BASE] != 0 { fail Denied { code: NOT_ALLOWED } }
+        s[at + RATIO_INITIAL] = a[1]
+        s[at + RATIO_MAINTENANCE] = a[2]
+    } else if op == OP_GRANT {
+        need(who, .Owner)?
+        let equity: perp.W = account_of(s, .Maintenance)?.total_collateral
+        put_mandate(mut s, perp.grant(equity, a[0], a[1], a[2], a[3], a[4], a[5], now)?)?
+    } else if op == OP_REVOKE {
+        need(who, .Owner)?
+        for k in 0..9u64 { s[MANDATE + k] = 0u64 }
+    } else if op == OP_WITHDRAW {
+        need(who, .Owner)?
+        if a[0] > s[DEPOSIT] { fail Denied { code: BAD_INPUT } }
+        // Margin on an open position means nothing at an old price.
+        for m in 0..MARKETS {
+            let at: u64 = MARKET + m * MARKET_WORDS
+            if s[at + BASE] != 0 && !fresh_at(s, m, now) { fail Denied { code: STALE_ORACLE } }
+        }
+        s[DEPOSIT] -= a[0]
+        if !account_of(s, .Initial)?.meets_requirement() { fail Denied { code: MARGIN } }
+    } else {
+        fail Denied { code: BAD_INPUT }
+    }
+}
+
+/// Applies one instruction: 0 and `s` is the new state, or a refusal number and `s` must be thrown
+/// away.
+pub fn apply(mut s: [u64], who: Who, op: u64, args: [u64], now: u64) -> u64 {
+    assert s.len() == WORDS && args.len() == 6
+    try {
+        act(mut s, who, op, args, now)?
+        0u64
+    } catch {
+        perp.Refused.Expired => EXPIRED,
+        perp.Refused.Market => MARKET_NOT_ALLOWED,
+        perp.Refused.Price => PRICE_OUTSIDE_BAND,
+        perp.Refused.DailyLimit => DAILY_LIMIT,
+        perp.Refused.Position => POSITION_TOO_LARGE,
+        perp.Refused.Floor => BELOW_FLOOR,
+        perp.Refused.Margin => MARGIN,
+        perp.Refused.StaleOracle => STALE_ORACLE,
+        perp.Refused.Terms => BAD_TERMS,
+        Denied { code } => code,
+        _ => MATHS,
+    }
+}

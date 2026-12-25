@@ -1,0 +1,43 @@
+namespace num_probe
+
+// One case in, one answer out, the same code on all three targets.
+// In: op (1 byte), a, b, d (32 bytes each, little-endian). Out: status (1 byte), result (32 bytes).
+
+pub const IN: u64 = 97
+pub const OUT: u64 = 33
+
+priv fn word(d: [u8], at: u64) -> num.U256 {
+    let w: [u64; 4] = [0u64; 4]
+    for i in 0..32u64 { w[i / 8] |= d[at + i].to_u64() << ((i % 8) * 8) }
+    num.U256 { w: w }
+}
+
+priv fn code(e: num.MathError) -> u8 {
+    match e {
+        .Overflow => 1u8,
+        .Underflow => 2u8,
+        .DivideByZero => 3u8,
+    }
+}
+
+priv fn compute(op: u8, a: num.U256, b: num.U256, d: num.U256) -> num.U256 fails { num.MathError } {
+    if op == 0 { return num.add(a, b)? }
+    if op == 1 { return num.sub(a, b)? }
+    if op == 2 { return num.mul(a, b)? }
+    if op == 3 { return num.div(a, b)? }
+    if op == 4 { return num.mul_div_down(a, b, d)? }
+    if op == 5 { return num.mul_div_up(a, b, d)? }
+    if op == 6 { return num.sqrt(a)? }
+    num.rem(a, b)?
+}
+
+pub fn eval(input: [u8], mut out: [u8]) {
+    assert input.len() == IN && out.len() == OUT
+    let result: num.U256 = num.ZERO
+    let status: u8 = 0u8
+    try {
+        result = compute(input[0], word(input, 1), word(input, 33), word(input, 65))?
+    } catch { e => { status = code(e) } }
+    out[0] = status
+    for i in 0..32u64 { out[1 + i] = (result.w[i / 8] >> ((i % 8) * 8)).to_u8() }
+}

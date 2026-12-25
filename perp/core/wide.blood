@@ -1,0 +1,224 @@
+namespace perp
+
+// Signed integers below 2^128 in size, and the range checks of Rust's u32, u64, i64, u128 and i128.
+// Blood 0.0.22 has no 128-bit type. Every operation here fails where Rust's checked one does; nothing
+// wraps. The division is `num`'s when an operand does not fit 64 bits.
+
+/// Sign and size. Zero is never negative.
+@derive(Copy, Eq)
+pub struct W {
+    pub neg: bool
+    pub hi: u64
+    pub lo: u64
+}
+
+pub const W0: W = W { neg: false, hi: 0u64, lo: 0u64 }
+priv const TOP: u64 = 0x8000_0000_0000_0000u64
+priv const LOW: u64 = 0xffff_ffffu64
+
+/// Why the maths refused.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// A result does not fit its type, or a division by zero.
+    Math
+    /// A position or weight that the venue's rules do not allow.
+    Invalid
+    /// A price that cannot be used.
+    Oracle
+}
+
+pub fn u(v: u64) -> W { W { neg: false, hi: 0u64, lo: v } }
+
+pub fn i(v: i64) -> W {
+    if v < 0 {
+        // `0 - v` traps for the smallest i64; its size is 2^63.
+        let size: u64 = if v == std.i64.MIN { TOP } else { (0i64 - v).to_u64() }
+        W { neg: true, hi: 0u64, lo: size }
+    } else {
+        u(v.to_u64())
+    }
+}
+
+pub fn wide(hi: u64, lo: u64) -> W { W { neg: false, hi: hi, lo: lo } }
+
+pub fn is_zero(a: W) -> bool { a.hi == 0 && a.lo == 0 }
+
+priv fn signed(neg: bool, hi: u64, lo: u64) -> W { W { neg: neg && (hi | lo) != 0, hi: hi, lo: lo } }
+
+pub fn neg(a: W) -> W { signed(!a.neg, a.hi, a.lo) }
+
+pub fn abs(a: W) -> W { W { neg: false, hi: a.hi, lo: a.lo } }
+
+priv fn mag_lt(a: W, b: W) -> bool { a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) }
+
+pub fn lt(a: W, b: W) -> bool {
+    if a.neg != b.neg { return a.neg }
+    if a.neg { mag_lt(b, a) } else { mag_lt(a, b) }
+}
+
+pub fn gt(a: W, b: W) -> bool { lt(b, a) }
+pub fn le(a: W, b: W) -> bool { !lt(b, a) }
+pub fn ge(a: W, b: W) -> bool { !lt(a, b) }
+pub fn min(a: W, b: W) -> W { if lt(b, a) { b } else { a } }
+pub fn max(a: W, b: W) -> W { if lt(a, b) { b } else { a } }
+
+@overflow(wrap)
+pub fn add(a: W, b: W) -> W fails { Refusal } {
+    if a.neg == b.neg {
+        let lo: u64 = a.lo + b.lo
+        let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+        let mid: u64 = a.hi + b.hi
+        let hi: u64 = mid + carry
+        if mid < a.hi || hi < mid { fail .Math }
+        return signed(a.neg, hi, lo)
+    }
+    // Opposite signs: the larger size less the smaller, with the larger one's sign.
+    let swap: bool = mag_lt(a, b)
+    let x: W = if swap { b } else { a }
+    let y: W = if swap { a } else { b }
+    let borrow: u64 = if x.lo < y.lo { 1u64 } else { 0u64 }
+    signed(x.neg, x.hi - y.hi - borrow, x.lo - y.lo)
+}
+
+pub fn sub(a: W, b: W) -> W fails { Refusal } { add(a, neg(b))? }
+
+/// 64 x 64 -> 128 from 32-bit halves.
+@overflow(wrap)
+priv fn full(a: u64, b: u64) -> W {
+    let a0: u64 = a & LOW
+    let a1: u64 = a >> 32
+    let b0: u64 = b & LOW
+    let b1: u64 = b >> 32
+    let p00: u64 = a0 * b0
+    let p01: u64 = a0 * b1
+    let p10: u64 = a1 * b0
+    let mid: u64 = (p00 >> 32) + (p01 & LOW) + (p10 & LOW)
+    wide(a1 * b1 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (mid << 32) | (p00 & LOW))
+}
+
+@overflow(wrap)
+pub fn mul(a: W, b: W) -> W fails { Refusal } {
+    if a.hi != 0 && b.hi != 0 { fail .Math }
+    let low: W = if (a.lo | b.lo) <= LOW { u(a.lo * b.lo) } else { full(a.lo, b.lo) }
+    let hi: u64 = low.hi
+    if a.hi != 0 || b.hi != 0 {
+        let c: W = if a.hi != 0 { full(a.hi, b.lo) } else { full(b.hi, a.lo) }
+        if c.hi != 0 { fail .Math }
+        hi = low.hi + c.lo
+        if hi < low.hi { fail .Math }
+    }
+    signed(a.neg != b.neg, hi, low.lo)
+}
+
+priv struct Parts {
+    q: W
+    r: W
+}
+
+priv fn parts(a: W, b: W) -> Parts fails { Refusal } {
+    if is_zero(b) { fail .Math }
+    if a.hi == 0 && b.hi == 0 {
+        return Parts { q: u(a.lo / b.lo), r: u(a.lo % b.lo) }
+    }
+    let n: num.U256 = num.from_u128(a.hi, a.lo)
+    let d: num.U256 = num.from_u128(b.hi, b.lo)
+    try {
+        let q: num.U256 = num.div(n, d)?
+        let r: num.U256 = num.rem(n, d)?
+        Parts { q: wide(q.w[1], q.w[0]), r: wide(r.w[1], r.w[0]) }
+    } catch {
+        _ => { fail .Math }
+    }
+}
+
+/// Toward zero, as Rust divides.
+pub fn div(a: W, b: W) -> W fails { Refusal } {
+    let p: Parts = parts(a, b)?
+    signed(a.neg != b.neg, p.q.hi, p.q.lo)
+}
+
+/// Toward minus infinity.
+pub fn div_floor(a: W, b: W) -> W fails { Refusal } {
+    let p: Parts = parts(a, b)?
+    let q: W = signed(a.neg != b.neg, p.q.hi, p.q.lo)
+    if a.neg != b.neg && !is_zero(p.r) { sub(q, u(1))? } else { q }
+}
+
+/// Up, for non-negative operands.
+pub fn div_ceil(a: W, b: W) -> W fails { Refusal } {
+    let p: Parts = parts(a, b)?
+    if is_zero(p.r) { p.q } else { add(p.q, u(1))? }
+}
+
+/// `a * b / d` rounded down, sizes only, with the product in 256 bits.
+pub fn muldiv_mag(a: W, b: W, d: W) -> W fails { Refusal } {
+    try {
+        let q: num.U256 = num.mul_div_down(num.from_u128(a.hi, a.lo), num.from_u128(b.hi, b.lo), num.from_u128(d.hi, d.lo))?
+        if q.w[2] | q.w[3] != 0 { fail Refusal.Math }
+        wide(q.w[1], q.w[0])
+    } catch {
+        _ => { fail Refusal.Math }
+    }
+}
+
+/// The largest r with r * r <= a, for non-negative a.
+pub fn isqrt(a: W) -> W fails { Refusal } {
+    try {
+        let r: num.U256 = num.sqrt(num.from_u128(a.hi, a.lo))?
+        wide(r.w[1], r.w[0])
+    } catch {
+        _ => { fail .Math }
+    }
+}
+
+// ---------------------------------------------------------------- the ranges of Rust's types
+
+/// i128.
+pub fn si(a: W) -> W fails { Refusal } {
+    if a.hi >= TOP && !(a.neg && a.hi == TOP && a.lo == 0) { fail .Math }
+    a
+}
+
+/// u128.
+pub fn un(a: W) -> W fails { Refusal } {
+    if a.neg { fail .Math }
+    a
+}
+
+pub fn to_u64(a: W) -> u64 fails { Refusal } {
+    if a.neg || a.hi != 0 { fail .Math }
+    a.lo
+}
+
+pub fn to_u32(a: W) -> u64 fails { Refusal } {
+    if a.neg || a.hi != 0 || a.lo > LOW { fail .Math }
+    a.lo
+}
+
+pub fn to_i64(a: W) -> i64 fails { Refusal } {
+    if a.hi != 0 { fail .Math }
+    if a.neg {
+        if a.lo > TOP { fail .Math }
+        if a.lo == TOP { std.i64.MIN } else { 0i64 - a.lo.to_i64() }
+    } else {
+        if a.lo >= TOP { fail .Math }
+        a.lo.to_i64()
+    }
+}
+
+pub fn i64w(a: W) -> W fails { Refusal } {
+    let _ = to_i64(a)?
+    a
+}
+
+pub fn iadd(a: W, b: W) -> W fails { Refusal } { si(add(a, b)?)? }
+pub fn isub(a: W, b: W) -> W fails { Refusal } { si(sub(a, b)?)? }
+pub fn imul(a: W, b: W) -> W fails { Refusal } { si(mul(a, b)?)? }
+pub fn idiv(a: W, b: W) -> W fails { Refusal } { si(div(a, b)?)? }
+
+pub fn pow10(n: u64) -> W fails { Refusal } {
+    if n > 38 { fail .Math }
+    let r: W = u(1)
+    for _k in 0..n { r = mul(r, u(10))? }
+    r
+}

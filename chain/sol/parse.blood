@@ -1,0 +1,60 @@
+namespace sol
+
+// The only place that walks the input buffer. Layout: account count, the accounts (a repeat is one
+// index byte padded to 8), instruction length and data, the program's key.
+
+@overflow(wrap)
+priv fn byte_at(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+
+priv fn word_at(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+
+@overflow(wrap)
+priv fn key_at(at: u64) -> Key needs { std.Unsafe } {
+    Key { w: [word_at(at), word_at(at + 8), word_at(at + 16), word_at(at + 24)] }
+}
+
+priv const EMPTY: Account = Account {
+    at: 0u64,
+    key: Key { w: [0u64, 0u64, 0u64, 0u64] },
+    owner: Key { w: [0u64, 0u64, 0u64, 0u64] },
+    signer: false,
+    writable: false,
+    executable: false,
+    data_len: 0u64,
+}
+
+/// Reads the input buffer the runtime hands to `entrypoint`. A program that names one account twice
+/// is refused: two views of one balance are how money gets counted twice.
+pub fn parse(input: u64) -> Context needs { std.Unsafe } fails { Fault } {
+    let count: u64 = word_at(input)
+    if count > MAX_ACCOUNTS { fail .TooManyAccounts }
+    let accounts: [Account; 10] = [EMPTY; 10]
+    let at: u64 = input + 8
+    for i in 0..count {
+        if byte_at(at) != 0xff { fail .DuplicateAccount }
+        let len: u64 = word_at(at + 80)
+        accounts[i] = Account {
+            at: at,
+            key: key_at(at + 8),
+            owner: key_at(at + 40),
+            signer: byte_at(at + 1) != 0,
+            writable: byte_at(at + 2) != 0,
+            executable: byte_at(at + 3) != 0,
+            data_len: len,
+        }
+        at = (at + 88 + len + GROWTH + 7) / 8 * 8 + 8
+    }
+    let data_len: u64 = word_at(at)
+    let args: [u8; 64] = [0u8; 64]
+    let copy: u64 = if data_len < MAX_ARGS { data_len } else { MAX_ARGS }
+    for i in 0..copy { args[i] = byte_at(at + 8 + i) }
+    let program_at: u64 = at + 8 + data_len
+    Context {
+        accounts: accounts,
+        count: count,
+        data_len: data_len,
+        args: args,
+        program_at: program_at,
+        program: key_at(program_at),
+    }
+}

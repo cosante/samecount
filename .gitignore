@@ -1,0 +1,15 @@
+.tmp/
+.blood/
+.build/
+.stage/
+node_modules/
+target/
+out/
+__pycache__/
+*.a
+*.o
+.env*
+.keys/
+*.log
+!perp/test/*.log
+!num/test/*.log

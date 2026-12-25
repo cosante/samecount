@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rights · Samecount</title><link rel="icon" href="../favicon.svg"><link rel="stylesheet" href="app.css"></head>
+<body data-screen="rights">
+<header></header>
+<main class="rightsPage">
+  <h1>Rights</h1>
+  <p class="lead">What a function may do is written in its signature. The compiler holds it to that.</p>
+  <div class="filters" role="group" aria-label="Show functions holding these rights"></div>
+  <section class="rights"></section>
+  <p class="note">Signatures read from the source on 25 December 2026. std.Unsafe can do anything, so review every function that holds it. Blood 0.0.22 is pre-alpha with known gaps in its ownership checker.</p>
+</main>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+const RIGHTS = ["Store", "Reads", "Writes", "Tokens", "Clock", "Unsafe"];
+const table = document.querySelector(".rights");
+const filters = document.querySelector(".filters");
+const picked = new Set();
+const open = new Set([0]);
+const escape = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+
+function cells(f) {
+  if (!f.rights.length) return '<span class="pure">needs nothing: no storage, no transfer, no clock</span>';
+  return RIGHTS.map((r) => f.rights.includes(r)
+    ? `<span class="cell on" role="img" aria-label="${r}: held"></span>`
+    : `<span class="cell off" role="img" aria-label="${r}: not held"></span>`).join("");
+}
+function render() {
+  const shown = DATA.functions.map((f, i) => [f, i]).filter(([f]) => [...picked].every((r) => f.rights.includes(r)));
+  table.innerHTML = `<div class="row head"><span>Function</span>${RIGHTS.map((r) => `<span>${r}</span>`).join("")}</div>` +
+    (shown.length ? shown.map(([f, i]) =>
+      `<div class="row"><button class="fn" data-i="${i}" aria-expanded="${open.has(i)}">${icon("next")}<b>${f.name}</b><small>${f.file}:${f.line}</small></button>${cells(f)}` +
+      (open.has(i) ? `<pre>${escape(f.code)}</pre>` : "") + "</div>").join("")
+      : '<p class="empty">No function here holds all of these rights.<button class="clear">Clear filter</button></p>');
+}
+if (!window.DATA) {
+  table.innerHTML = '<p class="empty">No signatures found. Run <code>python3 src/data.py</code> in brand/.</p>';
+} else {
+  RIGHTS.forEach((r) => {
+    const b = document.createElement("button");
+    b.textContent = r;
+    b.setAttribute("aria-pressed", "false");
+    b.onclick = () => {
+      picked.has(r) ? picked.delete(r) : picked.add(r);
+      b.setAttribute("aria-pressed", String(picked.has(r)));
+      render();
+    };
+    filters.append(b);
+  });
+  table.onclick = (e) => {
+    if (e.target.closest(".clear")) {
+      picked.clear();
+      filters.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", "false"));
+      return render();
+    }
+    const row = e.target.closest(".fn");
+    if (!row) return;
+    const i = Number(row.dataset.i);
+    open.has(i) ? open.delete(i) : open.add(i);
+    render();
+    table.querySelector(`[data-i="${i}"]`).focus();
+  };
+  render();
+}
+</script>
+</body>
+</html>

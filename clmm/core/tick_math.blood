@@ -1,0 +1,94 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm),
+// programs/amm/src/libraries/tick_math.rs: get_sqrt_price_at_tick, get_tick_at_sqrt_price.
+// Changed: written in Blood on num.U256; the magic factors are a table; the signed log is computed
+// with a bias in unsigned arithmetic (Blood's build has no 128-bit integers on Solana).
+
+pub const MIN_TICK: i64 = -443636
+pub const MAX_TICK: i64 = 443636
+pub const MIN_SQRT_PRICE: num.U256 = num.U256 { w: [4295048016u64, 0u64, 0u64, 0u64] }
+/// 79226673521066979257578248091
+pub const MAX_SQRT_PRICE: num.U256 = num.U256 { w: [0x845c_1aa9_4e69_579bu64, 0xfffe_c4b1u64, 0u64, 0u64] }
+
+priv const FACTORS: [u64; 19] = [
+    0xfffcb933bd6fb800u64, 0xfff97272373d4000u64, 0xfff2e50f5f657000u64, 0xffe5caca7e10f000u64,
+    0xffcb9843d60f7000u64, 0xff973b41fa98e800u64, 0xff2ea16466c9b000u64, 0xfe5dee046a9a3800u64,
+    0xfcbe86c7900bb000u64, 0xf987a7253ac65800u64, 0xf3392b0822bb6000u64, 0xe7159475a2caf000u64,
+    0xd097f3bdfd2f2000u64, 0xa9f746462d9f8000u64, 0x70d869a156f31c00u64, 0x31be135f97ed3200u64,
+    0x9aa508b5b85a500u64, 0x5d6af8dedc582cu64, 0x2216e584f5fau64,
+]
+
+/// sqrt(1.0001^tick) as Q64.64.
+pub fn sqrt_price_at_tick(tick: i64) -> num.U256 fails { Fault } {
+    if tick < MIN_TICK || tick > MAX_TICK { fail .TickRange }
+    let abs: u64 = if tick < 0 { (0 - tick).to_u64() } else { tick.to_u64() }
+    let ratio: num.U256 = if abs & 1u64 != 0 { num.from_u64(FACTORS[0]) } else { Q64 }
+    for i in 1..19u64 {
+        if abs & (1u64 << i) != 0 {
+            ratio = shr64(times(ratio, num.from_u64(FACTORS[i]))?)
+        }
+    }
+    if tick > 0 { ratio = over(MAX_U128, ratio)? }
+    ratio
+}
+
+// 59543866431248, 184467440737095516 and 15793534762490258745 are Raydium's constants.
+priv const LOG_BASE: num.U256 = num.U256 { w: [59543866431248u64, 0u64, 0u64, 0u64] }
+priv const LOW_ERROR: num.U256 = num.U256 { w: [184467440737095516u64, 0u64, 0u64, 0u64] }
+priv const HIGH_ERROR: num.U256 = num.U256 { w: [15793534762490258745u64, 0u64, 0u64, 0u64] }
+/// 2^20 * 2^64: added before the shift so that nothing is negative, taken off after it.
+priv const BIAS: num.U256 = num.U256 { w: [0u64, 1048576u64, 0u64, 0u64] }
+
+/// The greatest tick whose sqrt price is at most `price`.
+pub fn tick_at_sqrt_price(price: num.U256) -> i64 fails { Fault } {
+    if num.lt(price, MIN_SQRT_PRICE) || !num.lt(price, MAX_SQRT_PRICE) { fail .PriceRange }
+    // Inside the range the price is below 2^97, so two limbs hold it.
+    let hi: u64 = price.w[1]
+    let lo: u64 = price.w[0]
+    let msb: u64 = if hi != 0 { 63 + bits(hi) } else { bits(lo) - 1 }
+    // The top 64 bits of the price, the leading one at bit 63.
+    let r: u64 = if msb >= 64 {
+        (hi << (127 - msb)) | (lo >> (msb - 63))
+    } else {
+        lo << (63 - msb)
+    }
+    // Fraction bits of log2, in units of 2^-32.
+    let fraction: u64 = 0
+    let bit: u64 = 0x8000_0000u64
+    for _ in 0..16u64 {
+        let square: num.U256 = times(num.from_u64(r), num.from_u64(r))?
+        if square.w[1] >> 63 != 0 {
+            r = square.w[1]
+            fraction += bit
+        } else {
+            r = (square.w[1] << 1) | (square.w[0] >> 63)
+        }
+        bit >>= 1
+    }
+    let log2: num.U256 = if msb >= 64 {
+        sum(BIAS, times(num.from_u64(((msb - 64) << 32) + fraction), LOG_BASE)?)?
+    } else {
+        diff(BIAS, times(num.from_u64(((64 - msb) << 32) - fraction), LOG_BASE)?)?
+    }
+    let low: i64 = diff(log2, LOW_ERROR)?.w[1].to_i64() - 1048576
+    let high: i64 = sum(log2, HIGH_ERROR)?.w[1].to_i64() - 1048576
+    if low == high {
+        low
+    } else if !num.lt(price, sqrt_price_at_tick(high)?) {
+        high
+    } else {
+        low
+    }
+}
+
+/// The number of bits `v` needs.
+priv fn bits(v: u64) -> u64 {
+    let n: u64 = 0
+    let x: u64 = v
+    if x >> 32 != 0 { x >>= 32; n += 32 }
+    if x >> 16 != 0 { x >>= 16; n += 16 }
+    if x >> 8 != 0 { x >>= 8; n += 8 }
+    while x != 0 { x >>= 1; n += 1 }
+    n
+}

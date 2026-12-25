@@ -1,0 +1,124 @@
+namespace stylus
+
+// The rights, one service each. A function's `needs` row is the list of things it can do: one that
+// declares only `stylus.Reads` cannot name a write, a transfer or a call, and cannot provide them to
+// itself. Words are 32 bytes, big-endian, as the EVM has them. Addresses are 20 bytes.
+
+/// Reading storage.
+pub service Reads {
+    fn load(slot: [u8], mut out: [u8]);
+}
+
+/// Writing storage. Writes are cached by the chain until `flush`, which the entry point must call.
+pub service Writes {
+    fn store(slot: [u8], value: [u8]);
+    fn flush();
+}
+
+/// Who called, with what value, when, and what they sent. Nothing here changes anything.
+pub service Env {
+    fn caller(mut out: [u8]);
+    fn value(mut out: [u8]);
+    fn time() -> u64;
+    fn args(mut out: [u8]);
+    fn keccak(data: [u8], mut out: [u8]);
+}
+
+/// Answering: the return data and event logs.
+pub service Out {
+    fn result(data: [u8]);
+    /// `data` starts with `topics` words that are indexed (at most 4).
+    fn log(data: [u8], topics: u32);
+}
+
+/// Sending ether. It can send value and nothing else.
+pub service Tokens {
+    fn send(to: [u8], amount: [u8]) fails { Fault };
+}
+
+/// Calling any contract with any data and value. Pending writes are flushed and the storage cache is
+/// cleared around the call. The first `out.len()` bytes of the answer are copied; the answer's whole
+/// length is returned.
+pub service Calls {
+    fn call(to: [u8], data: [u8], value: [u8], mut out: [u8]) -> u64 fails { Fault };
+}
+
+pub layer Reads.Live: Reads needs { Vm } {
+    fn load(slot: [u8], mut out: [u8]) {
+        assert slot.len() == 32 && out.len() == 32
+        Vm.storage_load(slot, mut out)
+    }
+}
+
+pub layer Writes.Live: Writes needs { Vm } {
+    fn store(slot: [u8], value: [u8]) {
+        assert slot.len() == 32 && value.len() == 32
+        Vm.storage_cache(slot, value)
+    }
+    fn flush() {
+        Vm.storage_flush(0u32)
+    }
+}
+
+pub layer Env.Live: Env needs { Vm } {
+    fn caller(mut out: [u8]) {
+        assert out.len() == 20
+        Vm.msg_sender(mut out)
+    }
+    fn value(mut out: [u8]) {
+        assert out.len() == 32
+        Vm.msg_value(mut out)
+    }
+    fn time() -> u64 {
+        Vm.block_timestamp()
+    }
+    /// `out` must be exactly as long as the length the entry point was given.
+    fn args(mut out: [u8]) {
+        Vm.read_args(mut out)
+    }
+    fn keccak(data: [u8], mut out: [u8]) {
+        assert out.len() == 32
+        Vm.keccak(data, mut out)
+    }
+}
+
+pub layer Out.Live: Out needs { Vm } {
+    fn result(data: [u8]) {
+        Vm.write_result(data)
+    }
+    fn log(data: [u8], topics: u32) {
+        assert topics <= 4 && data.len() >= topics.to_u64() * 32
+        Vm.emit_log(data, topics)
+    }
+}
+
+pub struct Fault {
+    pub returned: u64
+}
+
+priv fn call_out(to: [u8], data: [u8], value: [u8]) -> u64 needs { Vm } fails { Fault } {
+    assert to.len() == 20 && value.len() == 32
+    Vm.storage_flush(1u32)
+    let len: [u32; 1] = [0u32; 1]
+    // All the gas left: the host passes on at most 63/64 of it.
+    if Vm.call(to, data, value, std.u64.MAX, mut len) != 0u8 { fail Fault { returned: len[0].to_u64() } }
+    len[0].to_u64()
+}
+
+pub layer Tokens.Live: Tokens needs { Vm } {
+    fn send(to: [u8], amount: [u8]) fails { Fault } {
+        let _ = call_out(to, b"", amount)?
+    }
+}
+
+pub layer Calls.Live: Calls needs { Vm } {
+    fn call(to: [u8], data: [u8], value: [u8], mut out: [u8]) -> u64 fails { Fault } {
+        let n: u64 = call_out(to, data, value)?
+        let copy: u64 = if n < out.len() { n } else { out.len() }
+        if copy > 0 { let _ = Vm.return_data(mut out, 0u32, copy.to_u32()) }
+        n
+    }
+}
+
+/// What the live layers stand on. A program names it once, in `user_entrypoint`.
+pub bundle Base = { Vm }

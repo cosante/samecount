@@ -1,0 +1,72 @@
+namespace maker
+
+// Fixed point for the quoting formulas. No floating point anywhere in this bot: the same log gives
+// the same quotes on every machine. Scale of ln and exp: 1e9.
+
+pub const E9: u64 = 1_000_000_000
+priv const LN2_E9: u64 = 693_147_181
+
+/// Natural logarithm of `x / 1e9`, scaled by 1e9, for x >= 1e9. Bit by bit (binary logarithm by
+/// repeated squaring), error below 1e-8.
+pub fn ln_e9(x: u64) -> u64 requires x >= E9 {
+    let whole: u64 = 0
+    let m: u64 = x
+    while m >= 2 * E9 {
+        m /= 2
+        whole += 1
+    }
+    // m in [1, 2) at scale 2^31
+    let r: u64 = (m << 31) / E9
+    let frac: u64 = 0
+    for i in 0..32u64 {
+        r = (r * r) >> 31
+        if r >= (1u64 << 32) {
+            r >>= 1
+            frac |= 1u64 << (31 - i)
+        }
+    }
+    let log2_q32: u64 = (whole << 32) | frac
+    // log2 * ln2, split so the product stays in 64 bits
+    (log2_q32 >> 32) * LN2_E9 + (((log2_q32 & 0xffff_ffffu64) * LN2_E9) >> 32)
+}
+
+/// `e^(y / 1e9)` scaled by 1e9. Saturates at 1e18 (e^20.7).
+pub fn exp_e9(y: u64) -> u64 {
+    let k: u64 = y / LN2_E9
+    if k >= 30 { return E9 * E9 }
+    let r: u64 = y % LN2_E9
+    let term: u64 = E9
+    let sum: u64 = E9
+    for n in 1..14u64 {
+        term = term * r / E9 / n
+        if term == 0 { break }
+        sum += term
+    }
+    let out: u64 = sum << k
+    if out > E9 * E9 { E9 * E9 } else { out }
+}
+
+/// The largest r with r * r <= n.
+pub fn isqrt(n: u64) -> u64 {
+    if n < 2 { return n }
+    let x: u64 = 1u64 << ((64 - std.u64.leading_zeros(n) + 1) / 2)
+    loop {
+        let y: u64 = (x + n / x) / 2
+        if y >= x { return x }
+        x = y
+    }
+}
+
+/// `a * b / c` rounded down, the product held in full (num). 0 if it does not fit.
+pub fn scale(a: u64, b: u64, c: u64) -> u64 {
+    let q = num.mul_div_down(num.from_u64(a), num.from_u64(b), num.from_u64(c)) ?? num.ZERO
+    num.to_u64(q) ?? 0u64
+}
+
+/// The sqrt price of `p` micro-USDC per SOL as the pools hold it: sqrt(p / 1e9) * 2^64. SOL (9
+/// decimals) is token 0, USDC (6) token 1.
+pub fn sqrt_q64(p: u64) -> u64 {
+    let scaled = num.mul_div_down(num.from_u128(p, 0u64), num.from_u128(1u64, 0u64), num.from_u64(E9)) ?? num.ZERO
+    let root = num.sqrt(scaled) ?? num.ZERO
+    num.to_u64(root) ?? 0u64
+}

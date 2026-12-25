@@ -1,0 +1,126 @@
+namespace bins
+
+// Shares. L = P * x + y; the first deposit of a bin gets shares equal to L, a later one
+// floor(L_in * supply / L_bin); withdrawals are floor(shares * reserve / supply) for each token
+// (Meteora "Liquidity Shares" and "Withdrawal Amounts"; LB section 3.3). One change: of the first
+// deposit's shares, MINIMUM_SHARES belong to nobody, against the share-price inflation attack
+// (Uniswap v2 whitepaper, section 3.4).
+
+pub const MINIMUM_SHARES: u64 = 1000u64
+
+@derive(Copy)
+pub struct Deposit {
+    pub shares: u64
+    pub fee: u64
+    pub bin: Bin
+}
+
+priv fn value(price: num.U256, x: u64, y: u64) -> num.U256 fails { num.MathError } {
+    num.add(num.mul(num.from_u64(x), price)?, num.mul(num.from_u64(y), one_q64())?)?
+}
+
+/// A bin may be worth at most 2^63 units of Y, and at most 2^63 units of X, after a deposit: `l`,
+/// its value after the deposit, is at most 2^63 times the smaller of 1 and the price. Swaps only turn
+/// one token into the other at the bin's price, so without this a reserve could grow past u64 when a
+/// bin is traded through, and every such swap would be refused until the provider who filled it left.
+/// The other half of u64 is left for the fees that compound in the bin.
+priv fn check_room(price: num.U256, l: num.U256) fails { Fault } {
+    let one: num.U256 = one_q64()
+    // The smaller of 1 and the price, a word in Q64.64 below 1; times 2^63 it is a shift.
+    let limit: num.U256 = if num.lt(price, one) {
+        num.from_u128(price.w[0] >> 1, price.w[0] << 63)
+    } else {
+        num.from_u128(1u64 << 63, 0u64)
+    }
+    if num.lt(limit, l) { fail Fault.Overflow }
+}
+
+/// `floor(shares * reserve / supply)`.
+pub fn pro_rata(reserve: u64, shares: u64, supply: u64) -> u64 fails { num.MathError } {
+    num.to_u64(num.mul_div_down(num.from_u64(reserve), num.from_u64(shares), num.from_u64(supply))?)?
+}
+
+/// Puts `dx` and `dy` into one bin. `rate` is the fee rate for the composition fee and `is_active`
+/// says whether the bin is the active one.
+///
+/// Composition fee (LB section 4.4; Meteora "Composition Fee"): a deposit into the active bin in a
+/// ratio that is not the bin's own would, taken out again, be a swap. The part that would be swapped,
+/// `delta`, pays `fee_on_top(delta, rate)`, the fee a swap with the same net input pays. Meteora
+/// charges delta * f * (1 + f), which is smaller by about delta * f^3; we take the swap formula so
+/// that a deposit is never a cheaper swap than a swap.
+pub fn deposit_bin(bin: Bin, dx: u64, dy: u64, rate: u64, is_active: bool) -> Deposit fails { Fault, num.MathError } {
+    let l_in: num.U256 = value(bin.price, dx, dy)?
+    if bin.supply == 0 {
+        let l: u64 = num.to_u64(num.div(l_in, one_q64())?)?
+        if l <= MINIMUM_SHARES { fail Fault.TooSmall }
+        let first: Bin = Bin { price: bin.price, x: dx, y: dy, supply: l }
+        check_room(bin.price, l_in)?
+        return Deposit { shares: l - MINIMUM_SHARES, fee: 0u64, bin: first }
+    }
+    let supply: num.U256 = num.from_u64(bin.supply)
+    let l_bin: num.U256 = value(bin.price, bin.x, bin.y)?
+    let shares: u64 = num.to_u64(num.mul_div_down(l_in, supply, l_bin)?)?
+    let fee: u64 = 0
+    if is_active && shares > 0 && rate > 0 {
+        let total: u64 = add_u64(bin.supply, shares)?
+        let back_x: u64 = pro_rata(add_u64(bin.x, dx)?, shares, total)?
+        let back_y: u64 = pro_rata(add_u64(bin.y, dy)?, shares, total)?
+        let fee_value: num.U256 = num.ZERO
+        if back_x < dx && back_y > dy {
+            fee = num.to_u64(fee_on_top(dx - back_x, rate)?)?
+            fee_value = num.mul(num.from_u64(fee), bin.price)?
+        } else if back_y < dy && back_x > dx {
+            fee = num.to_u64(fee_on_top(dy - back_y, rate)?)?
+            fee_value = num.mul(num.from_u64(fee), one_q64())?
+        }
+        if fee > 0 {
+            if !num.lt(fee_value, l_in) { fail Fault.TooSmall }
+            shares = num.to_u64(num.mul_div_down(num.sub(l_in, fee_value)?, supply, num.add(l_bin, fee_value)?)?)?
+        }
+    }
+    if shares == 0 { fail Fault.TooSmall }
+    let after: Bin = Bin { price: bin.price, x: add_u64(bin.x, dx)?, y: add_u64(bin.y, dy)?, supply: add_u64(bin.supply, shares)? }
+    // The value is linear in the reserves, so this is the value of `after`.
+    check_room(bin.price, num.add(l_bin, l_in)?)?
+    Deposit { shares: shares, fee: fee, bin: after }
+}
+
+/// The fee rate a composition fee is charged at: what a swap starting now would pay in the active bin.
+pub fn rate_now(pool: Pool, now: u64) -> u64 fails { Fault, num.MathError } {
+    let v: Volatility = pool.vol
+    refresh(mut v, pool.params, pool.active, now)
+    accumulate(mut v, pool.params, pool.active)
+    total_rate(pool.params, v.va)?
+}
+
+/// Deposits into bin `id` and returns the shares. Bins above the active one take only X, bins below
+/// only Y (LB section 2.3 and 4.1).
+pub fn add_at(mut pool: Pool, id: u64, dx: u64, dy: u64, rate: u64) -> u64 fails { Fault, num.MathError } {
+    let k: u64 = index_of(pool, id)?
+    if (id > pool.active && dy != 0) || (id < pool.active && dx != 0) { fail Fault.WrongSide }
+    let done: Deposit = deposit_bin(pool.bins[k], dx, dy, rate, id == pool.active)?
+    pool.bins[k] = done.bin
+    done.shares
+}
+
+pub fn add(mut pool: Pool, id: u64, dx: u64, dy: u64, now: u64) -> u64 fails { Fault, num.MathError } {
+    let rate: u64 = rate_now(pool, now)?
+    add_at(mut pool, id, dx, dy, rate)?
+}
+
+@derive(Copy)
+pub struct Amounts {
+    pub x: u64
+    pub y: u64
+}
+
+/// Burns `shares` of bin `id`. The caller checks that they are the owner's.
+pub fn remove(mut pool: Pool, id: u64, shares: u64) -> Amounts fails { Fault, num.MathError } {
+    let k: u64 = index_of(pool, id)?
+    let bin: Bin = pool.bins[k]
+    if shares == 0 || shares > bin.supply { fail Fault.NoShares }
+    let x: u64 = pro_rata(bin.x, shares, bin.supply)?
+    let y: u64 = pro_rata(bin.y, shares, bin.supply)?
+    pool.bins[k] = Bin { price: bin.price, x: bin.x - x, y: bin.y - y, supply: bin.supply - shares }
+    Amounts { x: x, y: y }
+}

@@ -1,0 +1,297 @@
+namespace bins_stylus
+
+// The price-bin pool for two ERC-20 tokens. The arithmetic is package bins, the same the Solana
+// program runs; calldata after the first byte is laid out as that program's instruction data
+// (little-endian u64), so one encoder serves both.
+//
+//   0 initialise  token X (20), token Y (20), both contracts, then u64 bin_step, base_factor, var_control, filter,
+//                 decay, reduction, max_va, first bin id, active bin id. Once.
+//   2 add         u8 low bin, u8 high bin, u8 shape, u64 X, u64 Y, u64 lowest and highest active bin
+//   3 remove      u8 low bin, u8 high bin, u8 0, u64 ten-thousandths, u64 least X, u64 least Y
+//   4 swap        u8 X for Y, u64 amount in, u64 least amount out
+//   5 state       no data: active, va, vr, ir, last, then x, y, supply of the 32 bins, then the
+//                 caller's 32 share counts (u64 big-endian)
+// A refusal reverts and returns its number as a u64.
+
+/// The one host function chain/stylus does not offer. It only reads this contract's address.
+extern service Here {
+    fn contract_address(@ptr mut dest: [u8]) = "vm_hooks__contract_address";
+    fn code_size(@ptr address: [u8]) -> u32 = "vm_hooks__account_code_size";
+}
+
+pub service Me {
+    fn address(mut out: [u8]);
+    fn has_code(address: [u8]) -> bool;
+}
+
+pub layer Me.Live: Me needs { Here } {
+    fn address(mut out: [u8]) {
+        assert out.len() == 20
+        Here.contract_address(mut out)
+    }
+    fn has_code(address: [u8]) -> bool {
+        assert address.len() == 20
+        Here.code_size(address) != 0u32
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Refused {
+    NotInitialised
+    Initialised
+    Reentered
+    BadCalldata
+    TransferFailed
+    NotPayable
+    NotAContract
+}
+
+priv const MAX_DATA: u64 = 113
+
+priv struct Call {
+    data: [u8; 113]
+    len: u64
+}
+
+priv fn u8_at(c: Call, at: u64) -> u64 fails { Refused } {
+    if at >= c.len { fail .BadCalldata }
+    c.data[at].to_u64()
+}
+
+priv fn u64_at(c: Call, at: u64) -> u64 fails { Refused } {
+    if at + 8 > c.len { fail .BadCalldata }
+    let v: u64 = 0
+    for i in 0..8u64 { v |= c.data[at + i].to_u64() << (i * 8) }
+    v
+}
+
+priv fn put_be(mut out: [u8], at: u64, value: u64) {
+    for i in 0..8u64 { out[at + 7 - i] = (value >> (i * 8)).to_u8() }
+}
+
+/// `transferFrom(from, to, amount)` on `token`, or `transfer(to, amount)` when `pull` is false. An
+/// ERC-20 may answer nothing or true; anything else is a failure.
+priv fn move_token(token: [u8], pull: bool, from: [u8], to: [u8], amount: u64) needs { stylus.Calls }
+    fails { Refused, stylus.Fault } {
+    if amount == 0 { return }
+    let data: [u8; 100] = [0u8; 100]
+    let len: u64 = if pull {
+        data[0] = 0x23u8
+        data[1] = 0xb8u8
+        data[2] = 0x72u8
+        data[3] = 0xddu8
+        for i in 0..20u64 {
+            data[16 + i] = from[i]
+            data[48 + i] = to[i]
+        }
+        put_be(mut data, 92, amount)
+        100u64
+    } else {
+        data[0] = 0xa9u8
+        data[1] = 0x05u8
+        data[2] = 0x9cu8
+        data[3] = 0xbbu8
+        for i in 0..20u64 { data[16 + i] = to[i] }
+        put_be(mut data, 60, amount)
+        68u64
+    }
+    let value: [u8; 32] = [0u8; 32]
+    let answer: [u8; 32] = [0u8; 32]
+    let got: u64 = stylus.Calls.call(token, data[0..len], value, mut answer)?
+    if got == 0 { return }
+    if got < 32 || answer[31] != 1u8 { fail .TransferFailed }
+    for i in 0..31u64 { if answer[i] != 0u8 { fail .TransferFailed } }
+}
+
+priv fn initialise(c: Call) needs { stylus.Reads, stylus.Writes, stylus.Env, Me } fails { Refused, bins.Fault, num.MathError } {
+    let a: [u64; 4] = read(0)
+    if a[0] != 0 { fail .Initialised }
+    if c.len != 113 { fail .BadCalldata }
+    let params = bins.Params {
+        bin_step: u64_at(c, 41)?, base_factor: u64_at(c, 49)?, var_control: u64_at(c, 57)?,
+        filter_period: u64_at(c, 65)?, decay_period: u64_at(c, 73)?, reduction: u64_at(c, 81)?, max_va: u64_at(c, 89)?,
+    }
+    let pool: bins.Pool = bins.blank()
+    bins.init(mut pool, params, u64_at(c, 97)?, bins.WINDOW, u64_at(c, 105)?, stylus.Env.time())?
+    let x: [u8; 20] = [0u8; 20]
+    let y: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        x[i] = c.data[1 + i]
+        y[i] = c.data[21 + i]
+    }
+    let same: bool = true
+    for i in 0..20u64 { if x[i] != y[i] { same = false } }
+    if same { fail .BadCalldata }
+    // A call to an address without code succeeds and answers nothing, which reads as a transfer done.
+    if !Me.has_code(x) || !Me.has_code(y) { fail .NotAContract }
+    write(0, [1u64, params.bin_step, params.base_factor, params.var_control])
+    write(1, [params.filter_period, params.decay_period, params.reduction, params.max_va])
+    write(3, [pool.base, pool.active, 0u64, 0u64])
+    write_address(4, x)
+    write_address(5, y)
+    save(pool)
+}
+
+/// The range is checked before any share word is read, in the order package bins checks it.
+priv fn check_range(bad: bool, lo: u64, hi: u64) fails { bins.Fault } {
+    if bad || lo > hi { fail bins.Fault.BadParams }
+    if hi >= bins.WINDOW { fail bins.Fault.OutsideWindow }
+}
+
+priv fn add(c: Call, caller: [u8]) needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Calls, Me }
+    fails { Refused, bins.Fault, num.MathError, stylus.Fault } {
+    let state: bins.Pool = bins.blank()
+    load(mut state)?
+    let active: u64 = state.active - state.base
+    if active < u64_at(c, 20)? || active > u64_at(c, 28)? { fail bins.Fault.Slippage }
+    let lo: u64 = u8_at(c, 1)?
+    let hi: u64 = u8_at(c, 2)?
+    check_range(u8_at(c, 3)? > bins.BID_ASK, lo, hi)?
+    let owned: [u64; 32] = read_shares(caller, lo, hi)
+    let taken: bins.Amounts = bins.add_shape(
+        mut state, mut owned, state.base + lo, state.base + hi, u8_at(c, 3)?, u64_at(c, 4)?, u64_at(c, 12)?, stylus.Env.time())?
+    set_lock(1u64)
+    save(state)
+    write_shares(caller, owned, lo, hi)
+    let me: [u8; 20] = [0u8; 20]
+    Me.address(mut me)
+    let token: [u8; 20] = [0u8; 20]
+    read_address(4, mut token)
+    move_token(token, true, caller, me, taken.x)?
+    read_address(5, mut token)
+    move_token(token, true, caller, me, taken.y)?
+    set_lock(0u64)
+}
+
+priv fn remove(c: Call, caller: [u8]) needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Calls }
+    fails { Refused, bins.Fault, num.MathError, stylus.Fault } {
+    let state: bins.Pool = bins.blank()
+    load(mut state)?
+    let lo: u64 = u8_at(c, 1)?
+    let hi: u64 = u8_at(c, 2)?
+    let bps: u64 = u64_at(c, 4)?
+    check_range(bps == 0 || bps > 10000, lo, hi)?
+    let owned: [u64; 32] = read_shares(caller, lo, hi)
+    let got: bins.Amounts = bins.remove_range(mut state, mut owned, state.base + lo, state.base + hi, u64_at(c, 4)?)?
+    if got.x < u64_at(c, 12)? || got.y < u64_at(c, 20)? { fail bins.Fault.Slippage }
+    set_lock(1u64)
+    save(state)
+    write_shares(caller, owned, lo, hi)
+    let token: [u8; 20] = [0u8; 20]
+    read_address(4, mut token)
+    move_token(token, false, caller, caller, got.x)?
+    read_address(5, mut token)
+    move_token(token, false, caller, caller, got.y)?
+    set_lock(0u64)
+}
+
+priv fn swap(c: Call, caller: [u8]) needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Calls, Me }
+    fails { Refused, bins.Fault, num.MathError, stylus.Fault } {
+    let state: bins.Pool = bins.blank()
+    load(mut state)?
+    let x_for_y: bool = u8_at(c, 1)? != 0
+    let trade: bins.Trade = bins.swap(mut state, x_for_y, u64_at(c, 2)?, u64_at(c, 10)?, stylus.Env.time())?
+    set_lock(1u64)
+    save(state)
+    let me: [u8; 20] = [0u8; 20]
+    Me.address(mut me)
+    let x: [u8; 20] = [0u8; 20]
+    let y: [u8; 20] = [0u8; 20]
+    read_address(4, mut x)
+    read_address(5, mut y)
+    if x_for_y {
+        move_token(x, true, caller, me, trade.used)?
+        move_token(y, false, me, caller, trade.out)?
+    } else {
+        move_token(y, true, caller, me, trade.used)?
+        move_token(x, false, me, caller, trade.out)?
+    }
+    set_lock(0u64)
+}
+
+priv fn view(caller: [u8]) needs { stylus.Reads, stylus.Env, stylus.Out } fails { Refused, bins.Fault, num.MathError } {
+    let state: bins.Pool = bins.blank()
+    load(mut state)?
+    let owned: [u64; 32] = read_shares(caller, 0u64, bins.WINDOW - 1)
+    let out: [u8; 1064] = [0u8; 1064]
+    put_be(mut out, 0, state.active)
+    put_be(mut out, 8, state.vol.va)
+    put_be(mut out, 16, state.vol.vr)
+    put_be(mut out, 24, state.vol.ir)
+    put_be(mut out, 32, state.vol.last)
+    for k in 0..bins.WINDOW {
+        put_be(mut out, 40 + k * 24, state.bins[k].x)
+        put_be(mut out, 48 + k * 24, state.bins[k].y)
+        put_be(mut out, 56 + k * 24, state.bins[k].supply)
+        put_be(mut out, 808 + k * 8, owned[k])
+    }
+    stylus.Out.result(out)
+}
+
+priv fn run(len: u64) needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Out, stylus.Calls, Me }
+    fails { Refused, bins.Fault, num.MathError, stylus.Fault } {
+    if len == 0 || len > MAX_DATA { fail .BadCalldata }
+    let data: [u8; 113] = [0u8; 113]
+    stylus.Env.args(mut data[0..len])
+    let c = Call { data: data, len: len }
+    let value: [u8; 32] = [0u8; 32]
+    stylus.Env.value(mut value)
+    for i in 0..32u64 { if value[i] != 0u8 { fail .NotPayable } }
+    let tag: u64 = c.data[0].to_u64()
+    let caller: [u8; 20] = [0u8; 20]
+    stylus.Env.caller(mut caller)
+    if tag == 5 {
+        view(caller)?
+        return
+    }
+    if tag == 0 {
+        initialise(c)?
+        return
+    }
+    let s: [u64; 4] = read(3)
+    if s[3] != 0 { fail .Reentered }
+    if tag == 2 { add(c, caller)? }
+    else if tag == 3 { remove(c, caller)? }
+    else if tag == 4 { swap(c, caller)? }
+    else { fail .BadCalldata }
+}
+
+priv fn refuse(code: u64) -> u32 needs { stylus.Out } {
+    let out: [u8; 8] = [0u8; 8]
+    put_be(mut out, 0, code)
+    stylus.Out.result(out)
+    1u32
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { stylus.Base, Here } {
+        provide { stylus.Reads.Live, stylus.Writes.Live, stylus.Env.Live, stylus.Out.Live, stylus.Calls.Live, Me.Live } {
+            try {
+                run(len.to_u64())?
+                stylus.Writes.flush()
+                0u32
+            } catch {
+                Refused.NotInitialised => refuse(300u64),
+                Refused.Initialised => refuse(301u64),
+                Refused.Reentered => refuse(302u64),
+                Refused.BadCalldata => refuse(303u64),
+                Refused.TransferFailed => refuse(304u64),
+                Refused.NotPayable => refuse(305u64),
+                Refused.NotAContract => refuse(306u64),
+                stylus.Fault { .. } => refuse(304u64),
+                bins.Fault.BadParams => refuse(200u64),
+                bins.Fault.PriceRange => refuse(201u64),
+                bins.Fault.OutsideWindow => refuse(202u64),
+                bins.Fault.WrongSide => refuse(203u64),
+                bins.Fault.TooSmall => refuse(204u64),
+                bins.Fault.Overflow => refuse(205u64),
+                bins.Fault.NoShares => refuse(206u64),
+                bins.Fault.Slippage => refuse(207u64),
+                num.MathError.Overflow => refuse(210u64),
+                num.MathError.Underflow => refuse(211u64),
+                num.MathError.DivideByZero => refuse(212u64),
+            }
+        }
+    }
+}

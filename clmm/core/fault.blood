@@ -1,0 +1,54 @@
+namespace clmm
+
+// Ported from raydium-io/raydium-clmm (Apache-2.0, see LICENSE.raydium-clmm), programs/amm/src/error.rs.
+// Changed: only the refusals this port can raise, renumbered.
+
+/// Why an instruction is refused. Nothing in this package traps on bad input and nothing wraps,
+/// except the fee growth counters, which wrap as Raydium's do.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    TickRange
+    PriceRange
+    PriceLimit
+    ZeroLiquidity
+    ZeroAmount
+    Overflow
+    TokenOverflow
+    NotEnoughLiquidity
+    BothZero
+    Slippage
+    BadTicks
+    BadPool
+    Full
+    NoPosition
+    VaultShort
+    SlotTaken
+    NotOwner
+    TooSmall
+    PartialFill
+}
+
+/// The number a transaction reports.
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .TickRange => 200
+        .PriceRange => 201
+        .PriceLimit => 202
+        .ZeroLiquidity => 203
+        .ZeroAmount => 204
+        .Overflow => 205
+        .TokenOverflow => 206
+        .NotEnoughLiquidity => 207
+        .BothZero => 208
+        .Slippage => 209
+        .BadTicks => 210
+        .BadPool => 211
+        .Full => 212
+        .NoPosition => 213
+        .VaultShort => 214
+        .SlotTaken => 215
+        .NotOwner => 216
+        .TooSmall => 217
+        .PartialFill => 218
+    }
+}

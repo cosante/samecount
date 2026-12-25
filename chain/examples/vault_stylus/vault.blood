@@ -1,0 +1,107 @@
+namespace vault_stylus
+
+// An ether vault: each caller has their own balance, which only they can take out.
+// Calldata: 0 deposit (payable) | 1 withdraw, amount (32 bytes) | 2 balance.
+// Amounts are kept in the low 8 bytes of a word; anything larger is refused.
+
+const DEPOSIT: u8 = 0u8
+const WITHDRAW: u8 = 1u8
+const BALANCE: u8 = 2u8
+
+/// The storage slot of a caller's balance: keccak of the address.
+fn slot_of(who: [u8], mut slot: [u8]) needs { stylus.Env } {
+    stylus.Env.keccak(who, mut slot)
+}
+
+/// The low 8 bytes of a big-endian word, or a refusal if anything above them is set.
+pub fn low_u64(word: [u8]) -> u64 fails { Refused } {
+    assert word.len() == 32
+    let v: u64 = 0
+    for i in 0..24u64 { if word[i] != 0 { fail .TooLarge } }
+    for i in 24..32u64 { v = (v << 8) | word[i].to_u64() }
+    v
+}
+
+pub fn put_u64(mut word: [u8], value: u64) {
+    assert word.len() == 32
+    for i in 0..24u64 { word[i] = 0u8 }
+    for i in 0..8u64 { word[24 + i] = (value >> (56 - i * 8)).to_u8() }
+}
+
+/// Only reads: the compiler would refuse a write here.
+pub fn balance_of(who: [u8]) -> u64 needs { stylus.Reads, stylus.Env } fails { Refused } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot_of(who, mut slot)
+    stylus.Reads.load(slot, mut word)
+    low_u64(word)?
+}
+
+fn set_balance(who: [u8], value: u64) needs { stylus.Writes, stylus.Env } {
+    let slot: [u8; 32] = [0u8; 32]
+    let word: [u8; 32] = [0u8; 32]
+    slot_of(who, mut slot)
+    put_u64(mut word, value)
+    stylus.Writes.store(slot, word)
+}
+
+pub enum Refused {
+    TooLarge
+    ShortCalldata
+    Unknown
+    NotPayable
+    Insufficient
+}
+
+pub fn run(len: u64) needs { stylus.Reads, stylus.Writes, stylus.Env, stylus.Out, stylus.Tokens }
+    fails { Refused, stylus.Fault } {
+    if len < 1 || len > 33 { fail .ShortCalldata }
+    let data: [u8; 33] = [0u8; 33]
+    stylus.Env.args(mut data[0..len])
+    let who: [u8; 20] = [0u8; 20]
+    stylus.Env.caller(mut who)
+    let paid: [u8; 32] = [0u8; 32]
+    stylus.Env.value(mut paid)
+    let value: u64 = low_u64(paid)?
+    if value != 0 && data[0] != DEPOSIT { fail .NotPayable }
+    let balance: u64 = balance_of(who)?
+
+    let answer: u64 = if data[0] == DEPOSIT {
+        if balance > std.u64.MAX - value { fail .TooLarge }
+        set_balance(who, balance + value)
+        balance + value
+    } else if data[0] == WITHDRAW {
+        if len != 33 { fail .ShortCalldata }
+        let amount: u64 = low_u64(data[1..33])?
+        if amount > balance { fail .Insufficient }
+        // The balance goes down before the money goes out, so a re-entering receiver finds it gone.
+        set_balance(who, balance - amount)
+        let word: [u8; 32] = [0u8; 32]
+        put_u64(mut word, amount)
+        stylus.Tokens.send(who, word)?
+        balance - amount
+    } else if data[0] == BALANCE {
+        balance
+    } else {
+        fail .Unknown
+    }
+    let out: [u8; 32] = [0u8; 32]
+    put_u64(mut out, answer)
+    stylus.Out.result(out)
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { stylus.Base } {
+        provide { stylus.Reads.Live, stylus.Writes.Live, stylus.Env.Live, stylus.Out.Live, stylus.Tokens.Live } {
+            try {
+                run(len.to_u64())?
+                stylus.Writes.flush()
+                0u32
+            } catch {
+                // Whatever was refused, returning 1 reverts the transaction, storage and all.
+                _ => 1u32,
+            }
+        }
+    }
+}

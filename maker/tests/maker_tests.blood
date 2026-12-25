@@ -1,0 +1,454 @@
+namespace maker
+
+// What the bot is held to. `python3 tool/build.py maker --for test` from blood-chain/.
+
+priv fn cfg_of(strategy: u64) -> Config {
+    Config { strategy, max_age: 3, cooldown: 5, ..base_config(Intensity { kinv: 100, a_e6: 300_000 }, 1) }
+}
+
+priv fn obs_at(t: u64, price: u64) -> Obs {
+    Obs { tick: Tick { t, price: [price, price, price], buy: [0u64, 0u64, 0u64], sell: [0u64, 0u64, 0u64] },
+          sol: 50_000_000_000u64, usdc: 5_000_000_000u64, hold_sol: 50_000_000_000u64, hold_usdc: 5_000_000_000u64 }
+}
+
+/// Past the warm-up: 70 calm seconds.
+priv fn warmed(cfg: Config, mut s: State) -> Decision {
+    let d: Decision = decide(cfg, mut s, obs_at(1000, 100_000_000))
+    for i in 1..70u64 { d = decide(cfg, mut s, obs_at(1000 + i, 100_000_000)) }
+    d
+}
+
+priv fn near(got: u64, want: u64, within: u64) -> bool {
+    if got > want { got - want <= within } else { want - got <= within }
+}
+
+test "ln, exp and the square root agree with known values" {
+    assert near(ln_e9(E9), 0, 2)
+    assert near(ln_e9(2 * E9), 693_147_181, 20)
+    assert near(ln_e9(10 * E9), 2_302_585_093, 40)
+    assert near(exp_e9(E9), 2_718_281_828, 200)
+    assert near(exp_e9(ln_e9(123 * E9)), 123 * E9, 2000)
+    assert isqrt(99) == 9 && isqrt(100) == 10 && isqrt(0) == 0
+    assert isqrt(std.u64.MAX) == 4_294_967_295u64
+}
+
+test "both ranges stand around the price after the warm-up" {
+    let s: State = start()
+    let d: Decision = warmed(cfg_of(GLFT), mut s)
+    assert d.reason == OK
+    assert d.quote.bid_lo < d.quote.bid_hi && d.quote.bid_hi < 100_000_000
+    assert d.quote.ask_lo > 100_000_000 && d.quote.ask_lo < d.quote.ask_hi
+}
+
+test "inventory skews the quotes away from what we already hold" {
+    for strategy in 1..4u64 {
+        let cfg: Config = cfg_of(strategy)
+        let flat: Spread = spread_of(cfg, 10_000, 0)
+        let long: Spread = spread_of(cfg, 10_000, 3000)
+        let short: Spread = spread_of(cfg, 10_000, -3000i64)
+        assert flat.bid == flat.ask
+        assert long.bid >= flat.bid && long.ask <= flat.ask
+        assert short.ask >= flat.ask && short.bid <= flat.bid
+    }
+}
+
+test "one venue left is stale data: the ranges are pulled" {
+    let cfg: Config = cfg_of(AS)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let d: Decision = decide(cfg, mut s, obs_at(1070, 100_000_000))
+    let lone: Obs = obs_at(1071, 100_000_000)
+    lone.tick.price[1] = 0
+    lone.tick.price[2] = 0
+    for t in 0..3u64 {
+        lone.tick.t = 1071 + t
+        d = decide(cfg, mut s, lone)
+    }
+    lone.tick.t = 1074
+    d = decide(cfg, mut s, lone)
+    assert d.reason == STALE && d.quote == NO_QUOTE
+}
+
+test "venues that disagree stop the quoting" {
+    let cfg: Config = cfg_of(AS)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let o: Obs = obs_at(1070, 100_000_000)
+    o.tick.price[2] = 101_000_000
+    assert decide(cfg, mut s, o).reason == WIDE
+}
+
+test "a gap in time quiets the bot, a clock running backwards stops it" {
+    let cfg: Config = cfg_of(AS)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    assert decide(cfg, mut s, obs_at(1080, 100_000_000)).reason == CLOCK
+    assert decide(cfg, mut s, obs_at(1085, 100_000_000)).reason == CLOCK    // still inside the cooldown
+    let t: u64 = 1086
+    for i in 0..10u64 { let _ = decide(cfg, mut s, obs_at(t + i, 100_000_000)) }
+    assert decide(cfg, mut s, obs_at(1096, 100_000_000)).reason == OK
+    assert decide(cfg, mut s, obs_at(1000, 100_000_000)).reason == CLOCK
+    assert decide(cfg, mut s, obs_at(1097, 100_000_000)).reason == CLOCK    // for good
+}
+
+test "a loss past the limit stops the bot for good, also when the money comes back" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let poorer: Obs = obs_at(1070, 100_000_000)
+    poorer.usdc -= cfg.max_loss + 1
+    let d: Decision = decide(cfg, mut s, poorer)
+    assert d.reason == LOSS && d.send && d.quote == NO_QUOTE
+    for i in 1..100u64 {
+        let back: Decision = decide(cfg, mut s, obs_at(1070 + i, 100_000_000))
+        assert back.reason == LOSS && !back.send
+    }
+}
+
+test "nothing is quoted before sixty calm seconds" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    for i in 0..60u64 { assert decide(cfg, mut s, obs_at(1000 + i, 100_000_000)).reason == WARMUP }
+    assert decide(cfg, mut s, obs_at(1060, 100_000_000)).reason == OK
+}
+
+test "a market jumping half a percent a second is too volatile to quote" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let d: Decision = decide(cfg, mut s, obs_at(1070, 100_000_000))
+    for i in 1..40u64 {
+        let price: u64 = if i % 2 == 0 { 100_000_000u64 } else { 100_500_000u64 }
+        d = decide(cfg, mut s, obs_at(1070 + i, price))
+    }
+    assert d.reason == VOL && d.quote == NO_QUOTE
+}
+
+test "giving back a gain past the limit stops the bot, though it is not behind holding" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let richer: Obs = obs_at(1070, 100_000_000)
+    richer.usdc += 150_000_000
+    assert decide(cfg, mut s, richer).reason == OK
+    assert decide(cfg, mut s, obs_at(1071, 100_000_000)).reason == LOSS
+}
+
+test "a price no other venue confirms cannot stop the bot for good" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    // long SOL, two venues silent past `max_age`, and the third prints 10 % low
+    let long: Obs = obs_at(1070, 100_000_000)
+    long.sol = 80_000_000_000
+    long.usdc = 2_000_000_000
+    assert decide(cfg, mut s, long).reason == OK
+    for t in 1071..1076u64 {
+        long.tick.t = t
+        long.tick.price = [90_000_000u64, 0u64, 0u64]
+        let _ = decide(cfg, mut s, long)
+    }
+    assert s.stopped == OK
+    // and when the others are back the loss limit still works
+    long.tick.t = 1076
+    long.tick.price = [90_000_000u64, 90_000_000u64, 90_000_000u64]
+    assert decide(cfg, mut s, long).reason == LOSS
+}
+
+test "re-centring the bins does not move a stale ask out of the arbitrageur's way" {
+    let w: World = test_world(BINS)
+    let v: BinVenue = bins_open(w, 100_000_000, 1000)?
+    let b: Books = Books { sol: 10_000_000_000u64, usdc: 0u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+    let q: Quote = Quote { ask_lo: 100_200_000u64, ask_hi: 100_400_000u64, ask_sol: 10_000_000_000u64, ..NO_QUOTE }
+    bins_place(mut b, mut v, q, 1000)?
+    // the price jumps 1.5 %, past the edge where the simulation re-centres the pool
+    let tick: Tick = obs_at(1001, 101_500_000).tick
+    bins_trade(mut b, mut v, w, tick, 101_500_000)?
+    assert v.recentred == 1
+    let held: Balance = bins_holdings(b, v)?
+    // all 10 SOL were offered at about 100.3: they are gone, at that price and not at 101.5
+    assert held.sol < 10_000_000
+    assert held.usdc > 1_000_000_000 && held.usdc < 1_010_000_000
+}
+
+test "a strategy that does not exist is refused" {
+    assert strategy_of("4")? == PASSIVE
+    let refused: bool = false
+    try { let _ = strategy_of("7")? } catch { Usage { .. } => { refused = true } }
+    assert refused
+}
+
+test "a steep fill intensity does not crash the quoting" {
+    let cfg: Config = Config { a_e6: 20_000_000, ..cfg_of(GLFT) }
+    let away: Spread = spread_of(cfg, 10_000, 0)
+    assert away.bid > 0 && away.ask == away.bid
+}
+
+test "at the inventory bound the side that would add to it is not quoted" {
+    let cfg: Config = cfg_of(GLFT)
+    let s: State = start()
+    let _ = warmed(cfg, mut s)
+    let long: Obs = obs_at(1070, 100_000_000)
+    // 4.5 lots over half: past the bound of 4, with USDC still there to bid with
+    long.sol = 100_000_000_000
+    long.usdc = 1_000_000_000
+    long.hold_sol = long.sol
+    long.hold_usdc = long.usdc
+    let d: Decision = decide(cfg, mut s, long)
+    assert d.reason == OK && d.quote.bid_usdc == 0 && d.quote.ask_sol > 0
+}
+
+test "the fair price is the middle venue, not the highest or the lowest" {
+    let v: Venues = NO_VENUES
+    let tick: Tick = obs_at(1000, 100_000_000).tick
+    tick.price = [100_200_000u64, 100_000_000u64, 100_100_000u64]
+    assert observe(mut v, tick, 3).price == 100_100_000
+}
+
+test "the floor holds the half spread above the move during our latency" {
+    let cfg: Config = Config { floor_milli: 10_000, ..cfg_of(FLOOR) }
+    let away: Spread = spread_of(cfg, 1_000_000, 0)
+    assert away.bid >= 14_140i64 && away.ask >= 14_140i64
+}
+
+test "an ask below the pool price is moved above it: it sells nothing for less" {
+    provide { Words(blank_words()) } {
+        clmm_open(test_world(CLMM), 100_000_000)?
+        let b: Books = Books { sol: 10_000_000_000u64, usdc: 0u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+        let q: Quote = Quote { ask_lo: 99_000_000u64, ask_hi: 99_500_000u64, ask_sol: 10_000_000_000u64, ..NO_QUOTE }
+        clmm_place(mut b, q, 100_000_000)?
+        let at: u64 = clmm.position_at(ASK_SLOT)?
+        assert !num.is_zero(clmm.get_u128(at + clmm.Q_LIQUIDITY))
+        let slot: u64 = clmm.POSITIONS_AT + ASK_SLOT * clmm.POSITION_WORDS
+        assert clmm.unpack_tick(clmm.Store.get(slot + clmm.Q_LOWER)) > clmm.unpack_tick(clmm.Store.get(clmm.P_TICK))
+        let held: Balance = clmm_holdings(b)?
+        assert held.usdc == 0
+    }
+}
+
+test "a seller who hits our bid leaves his fee with us, in SOL" {
+    provide { Words(blank_words()) } {
+        // a 10 % fee and nobody else worth speaking of, so the fee is far larger than the range
+        let w: World = World { fee_ppm: 100_000, others: 1_000_000_000, tolerance: 5000, ..test_world(CLMM) }
+        clmm_open(w, 100_000_000)?
+        let b: Books = Books { sol: 0u64, usdc: 5_000_000_000u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+        let q: Quote = Quote { bid_lo: 99_900_000u64, bid_hi: 99_950_000u64, bid_usdc: 5_000_000_000u64, ..NO_QUOTE }
+        clmm_place(mut b, q, 100_000_000)?
+        let tick: Tick = obs_at(1000, 100_000_000).tick
+        tick.sell = [1_000_000u64, 0u64, 0u64]    // 1,000 SOL offered, 2 % of it here
+        clmm_trade(mut b, w, tick, 100_000_000)?
+        clmm_place(mut b, NO_QUOTE, 100_000_000)?
+        let spent: u64 = 5_000_000_000u64 - b.usdc
+        assert spent > 100_000_000
+        // bought at 99.95 or less, so at least spent / 99.95 SOL; the fee adds a tenth on top
+        assert b.sol > scale(spent, E9, 99_950_000) * 105 / 100
+    }
+}
+
+/// `seconds` of a price that does not move, with takers only in the seconds `from .. to`.
+priv fn still_day(seconds: u64, from: u64, to: u64) -> std.bytes.Bytes {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..seconds {
+        data.push_u32_le((1000 + i).to_u32())
+        let volume: u32 = if i >= from && i < to { 4_000_000u32 } else { 0u32 }   // 4,000 SOL a venue a second
+        for v in 0..3u64 {
+            data.push_u32_le(100_000_000u32)
+            data.push_u32_le(volume)
+            data.push_u32_le(volume)
+        }
+    }
+    data
+}
+
+priv fn fees_of(data: std.bytes.Bytes, latency: u64, venue: u64) -> Summary fails { clmm.Fault, bins.Fault, num.MathError } {
+    let journal: std.bytes.Bytes = std.bytes.Bytes.new()
+    let nanos: Vec<u64> = []
+    let sends: Vec<u64> = []
+    let cfg: Config = Config { latency, ..cfg_of(FIXED) }
+    // takers reach two bins from the price, so that a post-only range can be hit on either venue
+    let w: World = World { tolerance: 3000, ..test_world(venue) }
+    day(data.view_of(), cfg, w, false, mut journal, false, mut nanos, mut sends)?
+}
+
+test "our orders are not in the pool before the latency has passed" {
+    // the first ranges are decided in second 60 and land in second 65
+    for venue in 0..2u64 {
+        let early: Summary = fees_of(still_day(80, 61, 65), 5, venue)?
+        assert early.sent > 0 && early.fees == 0
+        let later: Summary = fees_of(still_day(80, 65, 69), 5, venue)?
+        assert later.fees > 0
+    }
+}
+
+test "every transaction is paid for, and the day's result carries it" {
+    let s: Summary = fees_of(still_day(80, 0, 0), 1, CLMM)?
+    assert s.sent > 0 && s.costs == s.sent * test_world(CLMM).tx_cost
+    // nothing traded, so the loss is the costs and a few micro-USDC of the pool's rounding
+    assert s.vs_hold < 0 && (-s.vs_hold).to_u64() <= s.costs + 10
+}
+
+/// The risk officer as a state machine for the model checker: the state is the engine's own, the
+/// actions are what a market and a clock can do to it.
+priv struct Officer {
+    cfg: Config
+}
+
+impl verify.Model<State, u64> for Officer {
+    fn init(m: Officer, mut out: Vec<State>) {
+        let s: State = start()
+        let _ = warmed(m.cfg, mut s)
+        out.push(s)
+    }
+    fn actions(_m: Officer, _s: State, mut out: Vec<u64>) {
+        for a in 0..8u64 { out.push(a) }
+    }
+    fn step(m: Officer, s: State, a: u64) -> Option<State> {
+        if s.last_t > 1200 || s.last_t < 900 { return .None }
+        let next: State = s
+        let t: u64 = s.last_t + 1
+        let p: u64 = s.last_price
+        let o: Obs = obs_at(t, p)
+        if a == 1 { o = obs_at(t, p + p / 200) }            // up 0.5 %
+        if a == 2 { o = obs_at(t, p - p / 200) }            // down 0.5 %
+        if a == 3 { o.tick.price = [p, 0u64, 0u64] }        // two venues silent
+        if a == 4 { o.tick.price[0] = p + p / 100 }         // one venue 1 % away
+        if a == 5 { o.tick.t = t + 30 }                     // the clock jumps
+        if a == 6 { o.usdc -= 150_000_000 }                 // $150 missing, past the $100 limit
+        if a == 7 { o.tick.t = t - 5 }                      // the clock runs backwards
+        let _ = decide(m.cfg, mut next, o)
+        .Some(next)
+    }
+    fn check(_m: Officer, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.stopped != OK && s.quote != NO_QUOTE { broken.push(verify.FailureId.invariant("stopped-quotes-nothing", .Custom("stopped-quotes-nothing"))) }
+    }
+}
+
+test "model check: nothing is quoted once stopped, in every sequence of seven market events" {
+    let spec = verify.spec<Officer, State, u64>(Officer { cfg: cfg_of(GLFT) })
+    let found = spec.try_explore(verify.ExploreOptions { max_depth: .Some(7) })
+    match found.verdict {
+        .Violated { detail, .. } => { std.test.fail_msg(detail) }
+        .Unknown { detail, .. } => { std.test.fail_msg(detail) }
+        .Bounded { states, edges, depth, .. } => { let _ = dbg((states, edges, depth)) }
+        .Proved { .. } => {}
+        .Sampled { .. } => { std.test.fail_msg("sampled, not explored") }
+    }
+}
+
+/// xorshift64: the same market for the same seed.
+priv fn next(mut x: u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+priv fn moment(mut x: u64, t: u64, mut price: u64) -> Obs {
+    price = price * (998_000 + next(mut x) % 4001) / 1_000_000
+    let o: Obs = obs_at(t, price)
+    for v in 0..3u64 {
+        o.tick.buy[v] = next(mut x) % 200_000
+        o.tick.sell[v] = next(mut x) % 200_000
+    }
+    o
+}
+
+priv fn test_world(venue: u64) -> World {
+    World { venue, fee_ppm: 400, tx_cost: 2000, share_ppm: 20_000, tolerance: 500, others: 2_000_000_000_000,
+            capital: 10_000_000_000 }
+}
+
+/// The random market of the venue tests loses more than the $100 limit: with the limit on, the bot
+/// was stopped long before the end and the checks there had nothing to check.
+priv fn trading_cfg() -> Config { Config { max_loss: 1_000_000_000_000u64, ..cfg_of(GLFT) } }
+
+test "clmm venue: after random trading everyone can leave and the pool is never short" (seed: u64) {
+    provide { Words(blank_words()) } {
+        let w: World = test_world(CLMM)
+        clmm_open(w, 100_000_000)?
+        let b: Books = Books { sol: 50_000_000_000u64, usdc: 5_000_000_000u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+        let cfg: Config = trading_cfg()
+        let bot: State = start()
+        let price: u64 = 100_000_000
+        let x: u64 = seed + 1
+        for i in 0..600u64 {
+            let o: Obs = moment(mut x, 1000 + i, mut price)
+            clmm_trade(mut b, w, o.tick, price)?
+            let held: Balance = clmm_holdings(b)?
+            o.sol = held.sol
+            o.usdc = held.usdc
+            let d: Decision = decide(cfg, mut bot, o)
+            if d.send { clmm_place(mut b, d.quote, price)? }
+        }
+        let before: Balance = clmm_holdings(b)?
+        // not vacuous: the bot never stopped and something of ours is in the pool
+        assert bot.stopped == OK
+        assert before.sol != b.sol || before.usdc != b.usdc
+        clmm_place(mut b, NO_QUOTE, price)?
+        // taking our ranges back pays exactly what they were said to be worth
+        assert b.sol == before.sol && b.usdc == before.usdc
+        // then everyone else leaves: `decrease` fails if the pool holds less than it owes
+        let at: u64 = clmm.position_at(OTHERS_SLOT)?
+        let _ = clmm.decrease(OTHERS_SLOT, clmm.get_u128(at + clmm.Q_LIQUIDITY), 0u64, 0u64)?
+    }
+}
+
+test "bins venue: after random trading our shares are still worth what the pool can pay" (seed: u64) {
+    let w: World = test_world(BINS)
+    let v: BinVenue = bins_open(w, 100_000_000, 1000)?
+    let b: Books = Books { sol: 50_000_000_000u64, usdc: 5_000_000_000u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+    let cfg: Config = trading_cfg()
+    let bot: State = start()
+    let price: u64 = 100_000_000
+    let x: u64 = seed + 1
+    for i in 0..600u64 {
+        let o: Obs = moment(mut x, 1000 + i, mut price)
+        bins_trade(mut b, mut v, w, o.tick, price)?
+        let held: Balance = bins_holdings(b, v)?
+        o.sol = held.sol
+        o.usdc = held.usdc
+        let d: Decision = decide(cfg, mut bot, o)
+        if d.send { bins_place(mut b, mut v, d.quote, o.tick.t)? }
+    }
+    let before: Balance = bins_holdings(b, v)?
+    assert bot.stopped == OK
+    assert before.sol != b.sol || before.usdc != b.usdc
+    bins_place(mut b, mut v, NO_QUOTE, 2000)?
+    assert b.sol == before.sol && b.usdc == before.usdc
+}
+
+/// A short day of made-up seconds in the recorded format.
+priv fn made_up(seconds: u64) -> std.bytes.Bytes {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let price: u64 = 100_000_000
+    for i in 0..seconds {
+        price = price * (999_000 + (i * 7919 + 13) % 2001) / 1_000_000
+        data.push_u32_le((1000 + i).to_u32())
+        for v in 0..3u64 {
+            data.push_u32_le(price.to_u32())
+            data.push_u32_le(((i * 31 + v) % 90_000).to_u32())
+            data.push_u32_le(((i * 17 + v) % 90_000).to_u32())
+        }
+    }
+    data
+}
+
+test "a journal replays byte for byte, and one changed byte is found" {
+    let data: std.bytes.Bytes = made_up(600)
+    for venue in 0..2u64 {
+        let journal: std.bytes.Bytes = std.bytes.Bytes.new()
+        let nanos: Vec<u64> = []
+        let sends: Vec<u64> = []
+        let s: Summary = day(data.view_of(), cfg_of(GLFT), test_world(venue), true, mut journal, false, mut nanos, mut sends)?
+        assert s.sent > 0 && s.quoted > 0
+        assert journal.len() == HEADER + 600 * ENTRY
+        let same: Replayed = replay(journal.view_of())?
+        assert same.entries == 600 && same.different == 0
+        // the bid price inside the decision of second 100
+        let at: u64 = HEADER + 100 * ENTRY + 75
+        let changed: Vec<u8> = journal.view_of().to_vec()
+        changed[at] ^= 1
+        let other: Replayed = replay(changed)?
+        assert other.different == 1 && other.first == 100
+    }
+}

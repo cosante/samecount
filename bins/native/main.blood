@@ -1,0 +1,125 @@
+namespace bins_native
+
+// The bot's side of the pool: the same package bins as the two chain programs, as a native program.
+// It keeps one pool and the share counts of four owners, and replays instructions.
+//
+// stdin, per record of 136 bytes: u64 time (little-endian), u8 owner (0..3), 7 bytes unused, then the
+// instruction data as the programs read it (tags 0, 2, 3, 4; see bins/README.md).
+// stdout, per record, 136 u64 (little-endian): code (0 = done), two results, active, va, vr, ir,
+// last, then x, y, supply of the 32 bins, then the owner's 32 share counts.
+
+priv const RECORD: u64 = 136
+priv const ANSWER: u64 = 136
+
+@derive(Copy)
+priv struct World {
+    pool: bins.Pool
+    owned: [u64; 128]
+    open: bool
+}
+
+priv fn u64_at(r: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v |= r[at + i].to_u64() << (i * 8) }
+    v
+}
+
+priv fn apply(mut w: World, r: [u8], mut results: [u64; 2]) fails { bins.Fault, num.MathError } {
+    let now: u64 = u64_at(r, 0)
+    let who: u64 = (r[8] & 3u8).to_u64()
+    let data: [u8] = r[16..136]
+    let tag: u8 = data[0]
+    if tag == 0 {
+        if w.open { fail bins.Fault.BadParams }
+        let params = bins.Params {
+            bin_step: u64_at(data, 41), base_factor: u64_at(data, 49), var_control: u64_at(data, 57),
+            filter_period: u64_at(data, 65), decay_period: u64_at(data, 73), reduction: u64_at(data, 81),
+            max_va: u64_at(data, 89),
+        }
+        let made: bins.Pool = bins.blank()
+        bins.init(mut made, params, u64_at(data, 97), bins.WINDOW, u64_at(data, 105), now)?
+        w.pool = made
+        w.open = true
+        return
+    }
+    if !w.open { fail bins.Fault.BadParams }
+    let owned: [u64; 32] = [0u64; 32]
+    for k in 0..bins.WINDOW { owned[k] = w.owned[who * 32 + k] }
+    let pool: bins.Pool = w.pool
+    if tag == 2 {
+        let active: u64 = pool.active - pool.base
+        if active < u64_at(data, 20) || active > u64_at(data, 28) { fail bins.Fault.Slippage }
+        let taken: bins.Amounts = bins.add_shape(
+            mut pool, mut owned, pool.base + data[1].to_u64(), pool.base + data[2].to_u64(), data[3].to_u64(),
+            u64_at(data, 4), u64_at(data, 12), now)?
+        results[0] = taken.x
+        results[1] = taken.y
+    } else if tag == 3 {
+        let got: bins.Amounts = bins.remove_range(
+            mut pool, mut owned, pool.base + data[1].to_u64(), pool.base + data[2].to_u64(), u64_at(data, 4))?
+        if got.x < u64_at(data, 12) || got.y < u64_at(data, 20) { fail bins.Fault.Slippage }
+        results[0] = got.x
+        results[1] = got.y
+    } else if tag == 4 {
+        let trade: bins.Trade = bins.swap(mut pool, data[1] != 0u8, u64_at(data, 2), u64_at(data, 10), now)?
+        results[0] = trade.used
+        results[1] = trade.out
+    } else {
+        fail bins.Fault.BadParams
+    }
+    w.pool = pool
+    for k in 0..bins.WINDOW { w.owned[who * 32 + k] = owned[k] }
+}
+
+priv fn answer(mut w: World, r: [u8], mut out: std.bytes.Bytes) {
+    let results: [u64; 2] = [0u64; 2]
+    let code: u64 = 0
+    try {
+        apply(mut w, r, mut results)?
+    } catch {
+        bins.Fault.BadParams => { code = 200u64 },
+        bins.Fault.PriceRange => { code = 201u64 },
+        bins.Fault.OutsideWindow => { code = 202u64 },
+        bins.Fault.WrongSide => { code = 203u64 },
+        bins.Fault.TooSmall => { code = 204u64 },
+        bins.Fault.Overflow => { code = 205u64 },
+        bins.Fault.NoShares => { code = 206u64 },
+        bins.Fault.Slippage => { code = 207u64 },
+        num.MathError.Overflow => { code = 210u64 },
+        num.MathError.Underflow => { code = 211u64 },
+        num.MathError.DivideByZero => { code = 212u64 },
+    }
+    let who: u64 = (r[8] & 3u8).to_u64()
+    out.push_u64_le(code)
+    out.push_u64_le(results[0])
+    out.push_u64_le(results[1])
+    out.push_u64_le(w.pool.active)
+    out.push_u64_le(w.pool.vol.va)
+    out.push_u64_le(w.pool.vol.vr)
+    out.push_u64_le(w.pool.vol.ir)
+    out.push_u64_le(w.pool.vol.last)
+    for k in 0..bins.WINDOW {
+        out.push_u64_le(w.pool.bins[k].x)
+        out.push_u64_le(w.pool.bins[k].y)
+        out.push_u64_le(w.pool.bins[k].supply)
+    }
+    for k in 0..bins.WINDOW { out.push_u64_le(w.owned[who * 32 + k]) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let w = World { pool: bins.blank(), owned: [0u64; 128], open: false }
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {
+            let answers = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while buf.len() - at >= RECORD {
+                answer(mut w, buf.view_range(at, at + RECORD), mut answers)
+                at += RECORD
+            }
+            buf.consume(at)
+            std.sys.Stdio.write_out(answers.view_of())?
+        }
+        0u8
+    } catch { _ => 1u8 }
+}

@@ -1,0 +1,364 @@
+namespace probe
+
+// One case in (224 words), one answer out (40 words), the same code natively, in Stylus and on Solana.
+// The layout is the one oracle-rs/src/harness.rs reads. Out: word 0 is 0 or the refusal, then values.
+
+pub const IN: u64 = 224
+pub const OUT: u64 = 40
+
+priv fn take(d: [u64], mut at: u64) -> u64 {
+    at += 1
+    d[at - 1]
+}
+
+priv fn int(d: [u64], mut at: u64) -> i64 { take(d, mut at).to_i64() }
+
+priv fn flag(d: [u64], mut at: u64) -> bool { take(d, mut at) != 0 }
+
+/// Two words, high first, two's complement.
+@overflow(wrap)
+priv fn i128w(d: [u64], mut at: u64) -> perp.W {
+    let hi: u64 = take(d, mut at)
+    let lo: u64 = take(d, mut at)
+    if hi < 0x8000_0000_0000_0000u64 { return perp.wide(hi, lo) }
+    let low: u64 = 0u64 - lo
+    let high: u64 = 0u64 - hi - (if lo != 0 { 1u64 } else { 0u64 })
+    perp.W { neg: true, hi: high, lo: low }
+}
+
+priv fn u128w(d: [u64], mut at: u64) -> perp.W {
+    let hi: u64 = take(d, mut at)
+    let lo: u64 = take(d, mut at)
+    perp.wide(hi, lo)
+}
+
+priv fn put(mut out: [u64], mut at: u64, v: u64) {
+    out[at] = v
+    at += 1
+}
+
+priv fn put_w(mut out: [u64], mut at: u64, v: perp.W) {
+    put(mut out, mut at, if v.neg { 1u64 } else { 0u64 })
+    put(mut out, mut at, v.hi)
+    put(mut out, mut at, v.lo)
+}
+
+priv fn kind_of(v: u64) -> perp.MarginType {
+    if v == 0 { .Initial } else if v == 1 { .Fill } else { .Maintenance }
+}
+
+priv fn guard(d: [u64], mut at: u64) -> perp.Guard {
+    let amm: i64 = int(d, mut at)
+    let margin: i64 = int(d, mut at)
+    let conf: u64 = take(d, mut at)
+    let ratio: i64 = int(d, mut at)
+    perp.Guard { slots_stale_amm: amm, slots_stale_margin: margin, conf_max: conf, too_volatile_ratio: ratio }
+}
+
+priv fn oracle(d: [u64], mut at: u64) -> perp.Oracle {
+    let price: i64 = int(d, mut at)
+    let conf: u64 = take(d, mut at)
+    let delay: i64 = int(d, mut at)
+    let points: bool = flag(d, mut at)
+    let twap: i64 = int(d, mut at)
+    let twap5: i64 = int(d, mut at)
+    let stable: bool = flag(d, mut at)
+    perp.Oracle { price: price, conf: conf, delay: delay, has_points: points, twap: twap, twap5: twap5, stable: stable }
+}
+
+priv fn spot_market(d: [u64], mut at: u64) -> perp.SpotMarket {
+    let decimals: u64 = take(d, mut at)
+    let iaw: u64 = take(d, mut at)
+    let maw: u64 = take(d, mut at)
+    let ilw: u64 = take(d, mut at)
+    let mlw: u64 = take(d, mut at)
+    let imf: u64 = take(d, mut at)
+    let scale: u64 = take(d, mut at)
+    let deposits: u64 = take(d, mut at)
+    let cum_dep: u64 = take(d, mut at)
+    let cum_bor: u64 = take(d, mut at)
+    let tier: u64 = take(d, mut at)
+    let o: perp.Oracle = oracle(d, mut at)
+    let index: u64 = take(d, mut at)
+    perp.SpotMarket {
+        index: index, decimals: decimals, initial_asset_weight: iaw, maintenance_asset_weight: maw,
+        initial_liability_weight: ilw, maintenance_liability_weight: mlw, imf_factor: imf, scale_initial_start: scale,
+        deposit_balance: deposits, cumulative_deposit_interest: cum_dep, cumulative_borrow_interest: cum_bor, tier: tier, oracle: o,
+    }
+}
+
+priv fn perp_market(d: [u64], mut at: u64) -> perp.PerpMarket {
+    let settlement: bool = flag(d, mut at)
+    let expiry: i64 = int(d, mut at)
+    let tier: u64 = take(d, mut at)
+    let mri: u64 = take(d, mut at)
+    let mrm: u64 = take(d, mut at)
+    let imf: u64 = take(d, mut at)
+    let uiw: u64 = take(d, mut at)
+    let umw: u64 = take(d, mut at)
+    let uimf: u64 = take(d, mut at)
+    let umax: u64 = take(d, mut at)
+    let net: i64 = int(d, mut at)
+    let cfl: i64 = int(d, mut at)
+    let cfs: i64 = int(d, mut at)
+    let liq: u64 = take(d, mut at)
+    let if_fee: u64 = take(d, mut at)
+    let step: u64 = take(d, mut at)
+    let delay_override: i64 = int(d, mut at)
+    let low_override: i64 = int(d, mut at)
+    let o: perp.Oracle = oracle(d, mut at)
+    let _quote: u64 = take(d, mut at)
+    perp.PerpMarket {
+        settlement: settlement, expiry_price: expiry, tier: tier, margin_ratio_initial: mri, margin_ratio_maintenance: mrm,
+        imf_factor: imf, unrealized_initial_weight: uiw, unrealized_maintenance_weight: umw, unrealized_imf_factor: uimf,
+        unrealized_max_imbalance: umax, net_user_pnl: net, cumulative_funding_long: cfl, cumulative_funding_short: cfs,
+        liquidator_fee: liq, if_liquidation_fee: if_fee, step_size: step, delay_override: delay_override,
+        low_risk_delay_override: low_override, oracle: o,
+    }
+}
+
+priv fn spot_position(d: [u64], mut at: u64) -> perp.SpotPosition {
+    let scaled: u64 = take(d, mut at)
+    let borrow: bool = flag(d, mut at)
+    let bids: i64 = int(d, mut at)
+    let asks: i64 = int(d, mut at)
+    let orders: u64 = take(d, mut at)
+    perp.SpotPosition { scaled_balance: scaled, borrow: borrow, open_bids: bids, open_asks: asks, open_orders: orders }
+}
+
+priv fn perp_position(d: [u64], mut at: u64) -> perp.PerpPosition {
+    let base: i64 = int(d, mut at)
+    let quote: i64 = int(d, mut at)
+    let funding: i64 = int(d, mut at)
+    let bids: i64 = int(d, mut at)
+    let asks: i64 = int(d, mut at)
+    let orders: u64 = take(d, mut at)
+    let ratio: u64 = take(d, mut at)
+    perp.PerpPosition { base: base, quote: quote, last_funding: funding, open_bids: bids, open_asks: asks, open_orders: orders, max_margin_ratio: ratio }
+}
+
+// Where each block starts, so that only one market is decoded at a time.
+priv const SPOT_MARKETS: u64 = 9u64
+priv const SPOT_WORDS: u64 = 19u64
+priv const PERP_MARKETS: u64 = 66u64
+priv const PERP_WORDS: u64 = 26u64
+priv const SPOT_POSITIONS: u64 = 170u64
+priv const PERP_POSITIONS: u64 = 185u64
+
+priv fn margin(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let kind: perp.MarginType = kind_of(take(d, mut at))
+    let strict: bool = flag(d, mut at)
+    let buffer: u64 = take(d, mut at)
+    let user_ratio: u64 = take(d, mut at)
+    let rails: perp.Guard = guard(d, mut at)
+    let account: perp.Account = perp.open_account(perp.Ask { kind: kind, strict: strict, buffer: buffer, user_max_margin_ratio: user_ratio })
+    for i in 0..3u64 {
+        let pat: u64 = SPOT_POSITIONS + i * 5
+        let p: perp.SpotPosition = spot_position(d, mut pat)
+        let mat: u64 = SPOT_MARKETS + i * SPOT_WORDS
+        perp.add_spot(mut account, spot_market(d, mut mat), p, rails)?
+    }
+    for i in 0..4u64 {
+        let pat: u64 = PERP_POSITIONS + i * 7
+        let p: perp.PerpPosition = perp_position(d, mut pat)
+        let mat: u64 = PERP_MARKETS + i * PERP_WORDS
+        let qat: u64 = SPOT_MARKETS
+        perp.add_perp(mut account, perp_market(d, mut mat), spot_market(d, mut qat), p, rails)?
+    }
+    perp.close_account(account)?
+    let o: u64 = 1
+    put_w(mut out, mut o, account.total_collateral)
+    put_w(mut out, mut o, account.collateral_buffer)
+    put_w(mut out, mut o, account.requirement)
+    put_w(mut out, mut o, account.requirement_plus_buffer)
+    put_w(mut out, mut o, account.perp_liability)
+    put(mut out, mut o, account.spot_liabilities)
+    put(mut out, mut o, account.perp_liabilities)
+    put(mut out, mut o, if account.deposit_oracles_valid { 1u64 } else { 0u64 })
+    put(mut out, mut o, if account.liability_oracles_valid { 1u64 } else { 0u64 })
+    put(mut out, mut o, if account.meets_requirement() { 1u64 } else { 0u64 })
+    put_w(mut out, mut o, account.free_collateral()?)
+    put_w(mut out, mut o, if buffer > 0 { account.shortage()? } else { perp.W0 })
+}
+
+priv fn charge(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let rate: perp.W = i128w(d, mut at)
+    let with_amm: perp.W = i128w(d, mut at)
+    let long: perp.W = i128w(d, mut at)
+    let short: perp.W = i128w(d, mut at)
+    let total: perp.W = i128w(d, mut at)
+    let exchange: perp.W = u128w(d, mut at)
+    let liquidation: perp.W = u128w(d, mut at)
+    let withdrawn: perp.W = u128w(d, mut at)
+    let revenue: i64 = int(d, mut at)
+    let pool: perp.Pool = perp.Pool {
+        base_with_amm: with_amm, base_long: long, base_short: short, total_fee_minus_distributions: total,
+        total_exchange_fee: exchange, total_liquidation_fee: liquidation, total_fee_withdrawn: withdrawn,
+        net_revenue_since_last_funding: revenue,
+    }
+    let c: perp.Charged = perp.charge(pool, rate)?
+    let o: u64 = 1
+    put_w(mut out, mut o, c.rate_long)
+    put_w(mut out, mut o, c.rate_short)
+    put_w(mut out, mut o, c.imbalance)
+    put_w(mut out, mut o, c.total_fee_minus_distributions)
+    put_w(mut out, mut o, perp.i(c.net_revenue_since_last_funding))
+}
+
+priv fn owed(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let mark: i64 = int(d, mut at)
+    let twap: i64 = int(d, mut at)
+    let period: i64 = int(d, mut at)
+    let tier: u64 = take(d, mut at)
+    let rate: perp.W = perp.funding_rate(mark, twap, period, tier)?
+    let cumulative: perp.W = i128w(d, mut at)
+    let base: i64 = int(d, mut at)
+    let last: i64 = int(d, mut at)
+    let p: perp.PerpPosition = perp.PerpPosition { base: base, last_funding: last, ..perp.PERP_EMPTY }
+    let payment: perp.W = perp.funding_payment(cumulative, p)?
+    let delta: perp.W = i128w(d, mut at)
+    let size: perp.W = i128w(d, mut at)
+    let quote: perp.W = perp.payment_in_quote(delta, size)?
+    let o: u64 = 1
+    put_w(mut out, mut o, rate)
+    put_w(mut out, mut o, payment)
+    put_w(mut out, mut o, quote)
+}
+
+priv fn liquidations(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let which: u64 = take(d, mut at)
+    let o: u64 = 1
+    if which == 0 {
+        let shortage: perp.W = u128w(d, mut at)
+        let ratio: u64 = take(d, mut at)
+        let fee: u64 = take(d, mut at)
+        let if_fee: u64 = take(d, mut at)
+        let price: i64 = int(d, mut at)
+        let quote: i64 = int(d, mut at)
+        put(mut out, mut o, perp.base_to_cover(shortage, ratio, fee, if_fee, price, quote)?)
+    } else if which == 1 {
+        let shortage: perp.W = u128w(d, mut at)
+        let base: u64 = take(d, mut at)
+        let ratio: u64 = take(d, mut at)
+        let fee: u64 = take(d, mut at)
+        let price: i64 = int(d, mut at)
+        let quote: i64 = int(d, mut at)
+        let max: u64 = take(d, mut at)
+        put(mut out, mut o, perp.insurance_fee(shortage, base, ratio, fee, price, quote, max)?)
+    } else if which == 2 {
+        let shortage: perp.W = u128w(d, mut at)
+        let slot: u64 = take(d, mut at)
+        let last: u64 = take(d, mut at)
+        let initial: u64 = take(d, mut at)
+        let duration: u64 = take(d, mut at)
+        let freed: u64 = take(d, mut at)
+        put_w(mut out, mut o, perp.max_share(shortage, slot, last, initial, duration, freed)?)
+    } else if which == 3 {
+        let base: u64 = take(d, mut at)
+        let max: u64 = take(d, mut at)
+        let last: u64 = take(d, mut at)
+        let slot: u64 = take(d, mut at)
+        put(mut out, mut o, perp.liquidation_fee(base, max, last, slot)?)
+    } else if which == 4 {
+        let amount: u64 = take(d, mut at)
+        let step: u64 = take(d, mut at)
+        put(mut out, mut o, perp.round_down_to_step(amount, step)?)
+        put(mut out, mut o, perp.round_up_to_step(amount, step)?)
+    } else if which == 5 {
+        let loss: perp.W = i128w(d, mut at)
+        let long: perp.W = i128w(d, mut at)
+        let short: perp.W = i128w(d, mut at)
+        put_w(mut out, mut o, perp.bankruptcy_rate(loss, long, short)?)
+    } else {
+        let fee: u64 = take(d, mut at)
+        let maintenance: u64 = take(d, mut at)
+        let zero: perp.Oracle = perp.Oracle { price: 0i64, conf: 0u64, delay: 0i64, has_points: false, twap: 0i64, twap5: 0i64, stable: false }
+        let m: perp.PerpMarket = perp.PerpMarket {
+            settlement: false, expiry_price: 0i64, tier: 0u64, margin_ratio_initial: 0u64, margin_ratio_maintenance: maintenance,
+            imf_factor: 0u64, unrealized_initial_weight: 0u64, unrealized_maintenance_weight: 0u64, unrealized_imf_factor: 0u64,
+            unrealized_max_imbalance: 0u64, net_user_pnl: 0i64, cumulative_funding_long: 0i64, cumulative_funding_short: 0i64,
+            liquidator_fee: fee, if_liquidation_fee: 0u64, step_size: 1u64, delay_override: 0i64, low_risk_delay_override: 0i64, oracle: zero,
+        }
+        put(mut out, mut o, perp.max_liquidation_fee(m)?)
+    }
+}
+
+priv fn rank(v: perp.Validity) -> u64 {
+    match v {
+        .NonPositive => 0u64,
+        .TooVolatile => 1u64,
+        .TooUncertain => 2u64,
+        .StaleForMargin => 3u64,
+        .InsufficientDataPoints => 4u64,
+        .StaleForAmm => 5u64,
+        .Valid => 6u64,
+    }
+}
+
+priv fn oracles(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let rails: perp.Guard = guard(d, mut at)
+    let o: perp.Oracle = oracle(d, mut at)
+    let multiplier: u64 = take(d, mut at)
+    let delay_override: i64 = int(d, mut at)
+    let low_override: i64 = int(d, mut at)
+    let found: perp.Validity = perp.validity(o, rails, multiplier, delay_override, low_override)?
+    let n: u64 = 1
+    put(mut out, mut n, rank(found))
+    let actions: [perp.Action; 5] = [.Margin, .Liquidate, .Funding, .SettlePnl, .Fill]
+    for k in 0..5u64 { put(mut out, mut n, if perp.usable(found, actions[k]) { 1u64 } else { 0u64 }) }
+    let price: i64 = int(d, mut at)
+    let twap5: i64 = int(d, mut at)
+    let max: i64 = int(d, mut at)
+    put(mut out, mut n, if perp.divergent(price, twap5, max)? { 1u64 } else { 0u64 })
+}
+
+priv fn weights(d: [u64], mut out: [u64]) fails { perp.Refusal } {
+    let at: u64 = 1
+    let size: perp.W = u128w(d, mut at)
+    let imf: u64 = take(d, mut at)
+    let weight: u64 = take(d, mut at)
+    let _spot: bool = flag(d, mut at)
+    let bounded: bool = flag(d, mut at)
+    let o: u64 = 1
+    put(mut out, mut o, perp.size_premium_weight(size, imf, weight, 10000u64, bounded)?)
+    put(mut out, mut o, perp.size_discount_weight(size, imf, weight)?)
+}
+
+priv fn code(r: perp.Refusal) -> u64 {
+    match r {
+        .Math => 1u64,
+        .Invalid => 2u64,
+        .Oracle => 3u64,
+    }
+}
+
+pub fn eval(d: [u64], mut out: [u64]) {
+    assert d.len() == IN && out.len() == OUT
+    for i in 0..OUT { out[i] = 0u64 }
+    let op: u64 = d[0]
+    try {
+        if op == 1 {
+            margin(d, mut out)?
+        } else if op == 2 {
+            charge(d, mut out)?
+        } else if op == 3 {
+            owed(d, mut out)?
+        } else if op == 4 {
+            liquidations(d, mut out)?
+        } else if op == 5 {
+            oracles(d, mut out)?
+        } else {
+            weights(d, mut out)?
+        }
+    } catch {
+        r => {
+            for i in 0..OUT { out[i] = 0u64 }
+            out[0] = code(r)
+        }
+    }
+}

@@ -1,0 +1,29 @@
+namespace cost_stylus
+
+// The smallest contract around one mul_div: a, b, d as 32-byte little-endian words in, the result out.
+extern service Vm {
+    fn read_args(@ptr mut dest: [u8]) = "vm_hooks__read_args";
+    fn write_result(data: [u8]) = "vm_hooks__write_result";
+}
+
+priv fn word(d: [u8], at: u64) -> num.U256 {
+    let w: [u64; 4] = [0u64; 4]
+    for i in 0..32u64 { w[i / 8] |= d[at + i].to_u64() << ((i % 8) * 8) }
+    num.U256 { w: w }
+}
+
+@export("user_entrypoint")
+pub fn user_entrypoint(len: u32) -> u32 {
+    provide { Vm } {
+        assert len == 96
+        let data: [u8; 96] = [0u8; 96]
+        Vm.read_args(mut data)
+        try {
+            let q = num.mul_div_down(word(data, 0), word(data, 32), word(data, 64))?
+            let out: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { out[i] = (q.w[i / 8] >> ((i % 8) * 8)).to_u8() }
+            Vm.write_result(out)
+            0u32
+        } catch { _ => 1u32 }
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "maker"
+    entry: "maker.main"
+    deps: [ Dep { name: "num", source: .Path { path: "../num" } },
+            Dep { name: "clmm", source: .Path { path: "../clmm/core" } },
+            Dep { name: "bins", source: .Path { path: "../bins/core" } } ]
+}

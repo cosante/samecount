@@ -1,0 +1,2 @@
+world: venue bins, latency 1s, share 5000 ppm, fee 400 ppm, tx 2000 micro-USDC, capital $10000 restarted every day
+fill intensity from the first 3 days: 1/k = 81 pips, A = 391544 e-6/s

@@ -1,0 +1,198 @@
+namespace maker
+
+// One day of paper trading, the journal it writes, and the replay that checks it.
+//
+// Journal: "MKJ1", 17 config words, 7 world words (u64 little-endian), then one entry per second:
+// the observation (the 40-byte tick, then sol, usdc, hold_sol, hold_usdc) and the decision (one
+// byte reason, one byte send, six u64 of the standing ranges).
+
+pub const HEADER: u64 = 196    // 4 + 8 * (17 + 7)
+pub const ENTRY: u64 = 122
+priv const OBS_BYTES: u64 = 72
+
+@derive(Copy)
+pub struct Summary {
+    pub vs_hold: i64     // our end value minus holding the starting coins, after costs, micro-USDC
+    pub fees: u64        // pool fees earned
+    pub costs: u64       // transactions paid
+    pub sent: u64        // transactions
+    pub arb: u64         // USDC traded against us by arbitrageurs
+    pub other: u64       // USDC traded against us by everybody else
+    pub drawdown: u64    // deepest fall of vs_hold from its best point
+    pub quoted: u64      // seconds with ranges standing
+    pub halted: u64      // 1 if the officer stopped the day for good
+    pub recentred: u64   // bin pools reopened around the price (simulation artefact)
+}
+
+pub const EMPTY: Summary = Summary { vs_hold: 0i64, fees: 0u64, costs: 0u64, sent: 0u64, arb: 0u64, other: 0u64,
+                                     drawdown: 0u64, quoted: 0u64, halted: 0u64, recentred: 0u64 }
+
+pub fn plus(a: Summary, b: Summary) -> Summary {
+    Summary { vs_hold: a.vs_hold + b.vs_hold, fees: a.fees + b.fees, costs: a.costs + b.costs, sent: a.sent + b.sent,
+              arb: a.arb + b.arb, other: a.other + b.other,
+              drawdown: if a.drawdown > b.drawdown { a.drawdown } else { b.drawdown },
+              quoted: a.quoted + b.quoted, halted: a.halted + b.halted, recentred: a.recentred + b.recentred }
+}
+
+priv fn push_header(mut j: std.bytes.Bytes, cfg: Config, w: World) {
+    j.push_str("MKJ1")
+    let c: [u64; 17] = words(cfg)
+    for i in 0..17u64 { j.push_u64_le(c[i]) }
+    let d: [u64; 7] = world_words(w)
+    for i in 0..WORLD_WORDS { j.push_u64_le(d[i]) }
+}
+
+priv fn push_obs(mut j: std.bytes.Bytes, o: Obs) {
+    j.push_u32_le(o.tick.t.to_u32())
+    for v in 0..VENUES {
+        j.push_u32_le(o.tick.price[v].to_u32())
+        j.push_u32_le(o.tick.buy[v].to_u32())
+        j.push_u32_le(o.tick.sell[v].to_u32())
+    }
+    j.push_u64_le(o.sol)
+    j.push_u64_le(o.usdc)
+    j.push_u64_le(o.hold_sol)
+    j.push_u64_le(o.hold_usdc)
+}
+
+pub fn push_decision(mut j: std.bytes.Bytes, d: Decision) {
+    j.push_byte((d.reason & 0xff).to_u8())
+    j.push_byte(if d.send { 1u8 } else { 0u8 })
+    j.push_u64_le(d.quote.bid_lo)
+    j.push_u64_le(d.quote.bid_hi)
+    j.push_u64_le(d.quote.bid_usdc)
+    j.push_u64_le(d.quote.ask_lo)
+    j.push_u64_le(d.quote.ask_hi)
+    j.push_u64_le(d.quote.ask_sol)
+}
+
+/// The simulated venue of a day: one of the two pools.
+priv struct Sim {
+    books: Books
+    bins: BinVenue
+}
+
+/// Paper trades `data` (one record per second). With `record` the journal is written into `j`; with
+/// `timed` the nanoseconds from the raw price record to the finished quote are appended to `nanos`
+/// (every second) and to `sends` (only the seconds that send new ranges).
+pub fn day(data: [u8], cfg: Config, w: World, record: bool, mut j: std.bytes.Bytes, timed: bool, mut nanos: Vec<u64>, mut sends: Vec<u64>) -> Summary
+    fails { clmm.Fault, bins.Fault, num.MathError } {
+    provide { Words(blank_words()) } { paper(data, cfg, w, record, mut j, timed, mut nanos, mut sends)? }
+}
+
+priv fn paper(data: [u8], cfg: Config, w: World, record: bool, mut j: std.bytes.Bytes, timed: bool, mut nanos: Vec<u64>, mut sends: Vec<u64>) -> Summary
+    needs { clmm.Store } fails { clmm.Fault, bins.Fault, num.MathError } {
+    let n: u64 = data.len() / RECORD
+    let market: Venues = NO_VENUES
+    let bot: State = start()
+    let pending: [Quote; 16] = [NO_QUOTE; 16]
+    let waiting: [bool; 16] = [false; 16]
+    let delay: u64 = if cfg.latency > 15 { 15u64 } else if cfg.latency < 1 { 1u64 } else { cfg.latency }
+    let b: Books = Books { sol: 0u64, usdc: 0u64, fees: 0u64, traded_arb: 0u64, traded_other: 0u64 }
+    // a bin pool is made whatever the venue, and only traded when it is the venue
+    let v: BinVenue = bins_open(w, 100_000_000, 0)?
+    let opened: bool = false
+    let hold_sol: u64 = 0
+    let hold_usdc: u64 = 0
+    let out: Summary = EMPTY
+    let best: i64 = 0
+    if record { push_header(mut j, cfg, w) }
+    for i in 0..n {
+        let before: u64 = if timed { std.perf.now_ns() } else { 0u64 }
+        let tick: Tick = tick_at(data, i)
+        let decoded: u64 = if timed { std.perf.now_ns() - before } else { 0u64 }
+        let fair: Fair = observe(mut market, tick, cfg.max_age)
+        if !opened {
+            if fair.price == 0 { continue }
+            if w.venue == BINS { v = bins_open(w, fair.price, tick.t)? } else { clmm_open(w, fair.price)? }
+            hold_sol = scale(w.capital / 2, E9, fair.price)
+            hold_usdc = w.capital / 2
+            b.sol = hold_sol
+            b.usdc = hold_usdc
+            opened = true
+        }
+        let slot: u64 = i % 16
+        if waiting[slot] {
+            if w.venue == BINS { bins_place(mut b, mut v, pending[slot], tick.t)? } else { clmm_place(mut b, pending[slot], fair.price)? }
+            waiting[slot] = false
+        }
+        if fair.price != 0 {
+            if w.venue == BINS { bins_trade(mut b, mut v, w, tick, fair.price)? } else { clmm_trade(mut b, w, tick, fair.price)? }
+        }
+        let held: Balance = if w.venue == BINS { bins_holdings(b, v)? } else { clmm_holdings(b)? }
+        let obs: Obs = Obs { tick, sol: held.sol, usdc: if held.usdc > out.costs { held.usdc - out.costs } else { 0u64 },
+                             hold_sol, hold_usdc }
+        let asked: u64 = if timed { std.perf.now_ns() } else { 0u64 }
+        let d: Decision = decide(cfg, mut bot, obs)
+        if timed {
+            // the decision, and for one that must be sent the ticks and liquidity it goes out with
+            let ranges: u64 = if d.send { clmm_ranges(d.quote, fair.price)? } else { 0u64 }
+            let _ = ranges.black_box()
+            let spent: u64 = std.perf.now_ns() - asked + decoded
+            nanos.push(spent)
+            if d.send && d.quote != NO_QUOTE { sends.push(spent) }
+        }
+        if record {
+            push_obs(mut j, obs)
+            push_decision(mut j, d)
+        }
+        if d.send {
+            out.sent += 1
+            out.costs += w.tx_cost
+            pending[(i + delay) % 16] = d.quote
+            waiting[(i + delay) % 16] = true
+        }
+        if d.quote != NO_QUOTE { out.quoted += 1 }
+        if fair.price != 0 {
+            let ahead: i64 = value(obs.sol, obs.usdc, fair.price).to_i64() - value(hold_sol, hold_usdc, fair.price).to_i64()
+            out.vs_hold = ahead
+            if ahead > best { best = ahead }
+            if (best - ahead).to_u64() > out.drawdown { out.drawdown = (best - ahead).to_u64() }
+        }
+    }
+    out.fees = b.fees
+    out.arb = b.traded_arb
+    out.other = b.traded_other
+    out.halted = if bot.stopped != OK { 1u64 } else { 0u64 }
+    out.recentred = v.recentred
+    out
+}
+
+pub struct BadJournal {
+    pub what: str
+}
+
+priv fn u64_at(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64() | (std.bytes.load_u32_le(data, at + 4).to_u64() << 32)
+}
+
+@derive(Copy)
+pub struct Replayed {
+    pub entries: u64
+    pub different: u64    // entries whose decision does not come out the same, byte for byte
+    pub first: u64        // the first of them
+}
+
+/// Runs the engine again over the observations of a journal and compares every decision's bytes.
+pub fn replay(j: [u8]) -> Replayed fails { BadJournal } {
+    if j.len() < HEADER || j[0..4] != b"MKJ1"[0..4] { fail BadJournal { what: "not a journal" } }
+    if (j.len() - HEADER) % ENTRY != 0 { fail BadJournal { what: "cut off in the middle of an entry" } }
+    let c: [u64; 17] = [0u64; 17]
+    for i in 0..17u64 { c[i] = u64_at(j, 4 + i * 8) }
+    let cfg: Config = config_of(c)
+    let bot: State = start()
+    let out: Replayed = Replayed { entries: (j.len() - HEADER) / ENTRY, different: 0, first: 0 }
+    let again: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..out.entries {
+        let at: u64 = HEADER + i * ENTRY
+        let obs: Obs = Obs { tick: tick_at(j[at..at + RECORD], 0), sol: u64_at(j, at + 40), usdc: u64_at(j, at + 48),
+                             hold_sol: u64_at(j, at + 56), hold_usdc: u64_at(j, at + 64) }
+        again.clear()
+        push_decision(mut again, decide(cfg, mut bot, obs))
+        if again.view_of() != j[at + OBS_BYTES..at + ENTRY] {
+            if out.different == 0 { out.first = i }
+            out.different += 1
+        }
+    }
+    out
+}

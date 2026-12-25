@@ -1,0 +1,111 @@
+namespace perp
+
+// Oracle guard rails. Ported from programs/drift/src/math/oracle.rs and state/oracle.rs
+// (velocity-exchange/protocol-v2, Apache-2.0); the logging is gone.
+
+/// From worst to best, as upstream orders them.
+@derive(Copy, Eq)
+pub enum Validity {
+    NonPositive
+    TooVolatile
+    TooUncertain
+    StaleForMargin
+    InsufficientDataPoints
+    StaleForAmm
+    Valid
+}
+
+/// What the price is wanted for.
+@derive(Copy, Eq)
+pub enum Action {
+    Margin
+    Liquidate
+    Funding
+    SettlePnl
+    Fill
+}
+
+pub fn validity(o: Oracle, g: Guard, conf_multiplier: u64, delay_override: i64, low_risk_override: i64) -> Validity fails { Refusal } {
+    let price: W = i(o.price)
+    let twap: W = i(o.twap)
+    let too_volatile: bool = gt(to_i64w(div(max(price, twap), max(min(twap, price), u(1)))?)?, i(g.too_volatile_ratio))
+    // A negative price has no confidence percentage and a zero one divides by zero: both refuse.
+    let conf_pct: u64 = to_u64(div(u(to_u64(mul(u(o.conf), u(1000000))?)?), u(to_u64(price)?))?)?
+    let conf_max: u64 = to_u64(mul(u(g.conf_max), u(conf_multiplier))?)?
+    let amm_immediate: bool = if delay_override != 0 { o.delay > (if delay_override > 0 { delay_override } else { 0i64 }) } else { true }
+    let amm_low_risk: bool = if low_risk_override != 0 {
+        o.delay > (if low_risk_override > 0 { low_risk_override } else { 0i64 })
+    } else {
+        o.delay > g.slots_stale_amm
+    }
+    let margin_slots: i64 = if o.stable { times_three(g.slots_stale_margin) } else { g.slots_stale_margin }
+    if o.price <= 0 {
+        .NonPositive
+    } else if too_volatile {
+        .TooVolatile
+    } else if conf_pct > conf_max {
+        .TooUncertain
+    } else if o.delay > margin_slots {
+        .StaleForMargin
+    } else if !o.has_points {
+        .InsufficientDataPoints
+    } else if amm_immediate || amm_low_risk {
+        .StaleForAmm
+    } else {
+        .Valid
+    }
+}
+
+/// Upstream's `saturating_mul(3)`: a plain product traps at the ends of i64.
+priv fn times_three(v: i64) -> i64 {
+    if v > std.i64.MAX / 3i64 { std.i64.MAX } else if v < std.i64.MIN / 3i64 { std.i64.MIN } else { v * 3i64 }
+}
+
+priv fn to_i64w(a: W) -> W fails { Refusal } { i64w(a)? }
+
+pub fn usable(v: Validity, action: Action) -> bool {
+    match action {
+        .Margin => v != .NonPositive && v != .TooVolatile && v != .TooUncertain && v != .StaleForMargin
+        .Liquidate => v != .NonPositive && v != .TooVolatile
+        .Funding => v == .Valid || v == .StaleForAmm || v == .InsufficientDataPoints || v == .StaleForMargin
+        .SettlePnl => v == .Valid || v == .StaleForAmm || v == .InsufficientDataPoints || v == .StaleForMargin
+        .Fill => v != .NonPositive && v != .TooVolatile && v != .TooUncertain
+    }
+}
+
+/// How many times the 2% confidence limit a perpetual market of this tier tolerates.
+pub fn perp_conf_multiplier(tier: u64) -> u64 {
+    if tier <= 1 { 1u64 } else if tier == 2 { 2u64 } else if tier == 3 { 10u64 } else { 50u64 }
+}
+
+/// The same for a collateral asset.
+pub fn spot_conf_multiplier(tier: u64) -> u64 {
+    if tier <= 1 { 1u64 } else if tier == 2 { 5u64 } else { 50u64 }
+}
+
+/// Is the price at least `max_divergence` (10^-6) from its five-minute average? Upstream:
+/// is_oracle_too_divergent_with_twap_5min in math/orders.rs.
+pub fn divergent(price: i64, twap5: i64, max_divergence: i64) -> bool fails { Refusal } {
+    let gap: W = i64w(abs(i64w(sub(i(price), i(twap5))?)?))?
+    let scaled: W = i64w(mul(gap, u(1000000))?)?
+    let pct: W = i64w(div(scaled, i64w(abs(i(twap5)))?)?)?
+    ge(pct, i(max_divergence))
+}
+
+/// The price and its five-minute average; `strict` takes the worse of the two for each side.
+@derive(Copy)
+pub struct Strict {
+    pub current: i64
+    pub twap: i64
+    pub strict: bool
+}
+
+pub fn strict_price(o: Oracle, strict: bool) -> Strict fails { Refusal } {
+    if o.price <= 0 { fail .Oracle }
+    if strict && o.twap5 <= 0 { fail .Oracle }
+    Strict { current: o.price, twap: o.twap5, strict: strict }
+}
+
+pub fn Strict.max(s: Strict) -> i64 { if s.strict && s.twap > s.current { s.twap } else { s.current } }
+
+pub fn Strict.min(s: Strict) -> i64 { if s.strict && s.twap < s.current { s.twap } else { s.current } }

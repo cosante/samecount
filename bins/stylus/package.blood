@@ -1,0 +1,22 @@
+Package {
+    name: "bins_stylus"
+    entry: "bins_stylus.main"
+    ffi: Ffi {
+        symbols: ["user_entrypoint", "vm_hooks__*"]
+    }
+    deps: [
+        Dep {
+            name: "num"
+            source: .Path { path: "../../num" }
+        }
+        Dep {
+            name: "bins"
+            source: .Path { path: "../core" }
+        }
+        Dep {
+            name: "stylus"
+            source: .Path { path: "../../chain/stylus" }
+            allow_ffi: true
+        }
+    ]
+}

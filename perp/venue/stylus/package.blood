@@ -1,0 +1,11 @@
+Package {
+    name: "venue_stylus"
+    entry: "venue_stylus.main"
+    ffi: Ffi {
+        symbols: ["user_entrypoint"]
+    }
+    deps: [
+        Dep { name: "stylus", source: .Path { path: "../../../chain/stylus" }, allow_ffi: true },
+        Dep { name: "venue", source: .Path { path: "../shared" } }
+    ]
+}
