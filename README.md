@@ -72,6 +72,11 @@ There is no interface to operate: each part is a library, a program or a command
 [tool/README.md](tool/README.md), then the README in `clmm/`, `bins/`, `perp/` or `maker/`.
 `brand/screens/match.html` and `rights.html` show the recorded runs in a browser.
 
+## How it was made
+
+The code was written with AI coding models in December 2026 and checked by running it against the originals named
+above. What was not run for 0.1: the Rust comparison tests and `perp/check.sh` from a clean copy.
+
 ## Licence
 
 MIT (`LICENSE`). The pool maths is ported from Raydium and the margin maths from Drift's former protocol-v2,
