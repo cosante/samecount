@@ -1,0 +1,204 @@
+// The float decoder of gpt/train, in integers. Activations are Q20 in i64, weights Q14 (kept in u16, plus 32768),
+// attention weights and probabilities Q30. One token at a time; keys and values of earlier
+// positions are kept by the caller (Cache), so a name of 16 letters needs one pass.
+namespace gpt
+
+pub const VOCAB: u64 = 27
+pub const BOS: u64 = 26
+pub const BLOCK: u64 = 16
+const EMBD: u64 = 16
+const HEADS: u64 = 4
+const HEAD_DIM: u64 = 4
+const MLP: u64 = 64
+
+const WPE: u64 = VOCAB * EMBD
+const HEAD_AT: u64 = WPE + BLOCK * EMBD
+const WQ: u64 = HEAD_AT + VOCAB * EMBD
+const WK: u64 = WQ + 256
+const WV: u64 = WK + 256
+const WO: u64 = WV + 256
+const FC1: u64 = WO + 256
+const FC2: u64 = FC1 + MLP * EMBD
+
+/// 1e-5 of the float model's RMSNorm, in Q40.
+const EPS_Q40: u64 = 10995116
+/// 2^23 / ln 2: the constant of the float model's fast_exp.
+const EXP_SCALE: i64 = 12102203
+/// Temperature 0.5.
+const INV_T: i64 = 2
+
+/// Keys and values of the positions already seen: BLOCK * EMBD each.
+pub const CACHE: u64 = BLOCK * EMBD
+
+/// Sixteen products of weights kept as `weight + 32768` with activations. Unsigned halves load in one
+/// instruction each on sBPF (a signed one takes three), and the bias leaves the sum as
+/// 32768 * (sum of x), which matvec takes off once. Both slices are exactly 16 long where this is
+/// called, so the compiler drops the bounds checks. Products stay under 2^16 * 2^30 and there are
+/// at most 64 of them: wrapping arithmetic is safe and saves a check after every step.
+@overflow(wrap) @inline(always)
+priv fn dot16(w: [u16], x: [i64]) -> i64 {
+    w[0].to_i64() * x[0] + w[1].to_i64() * x[1] + w[2].to_i64() * x[2] + w[3].to_i64() * x[3]
+        + w[4].to_i64() * x[4] + w[5].to_i64() * x[5] + w[6].to_i64() * x[6] + w[7].to_i64() * x[7]
+        + w[8].to_i64() * x[8] + w[9].to_i64() * x[9] + w[10].to_i64() * x[10] + w[11].to_i64() * x[11]
+        + w[12].to_i64() * x[12] + w[13].to_i64() * x[13] + w[14].to_i64() * x[14] + w[15].to_i64() * x[15]
+}
+
+/// out[r] = sum over c of weight[at + r * nin + c] * x[c], for nin a multiple of 16.
+@overflow(wrap) @inline(never)
+priv fn matvec(w: [u16], at: u64, x: [i64], mut out: [i64]) {
+    let nin = x.len()
+    let bias: i64 = 0
+    for c in 0..nin { bias += x[c] }
+    bias <<= 15
+    let k = at
+    for r in 0..out.len() {
+        let s: i64 = -bias
+        let c: u64 = 0
+        while c < nin {
+            s += dot16(w[k + c..k + c + 16], x[c..c + 16])
+            c += 16
+        }
+        out[r] = s >> 14
+        k += nin
+    }
+}
+
+/// a / b toward zero, b > 0, through the unsigned division: sBPF has no signed one.
+priv fn div(a: i64, b: i64) -> i64 {
+    if a < 0 { -((-a).to_u64() / b.to_u64()).to_i64() } else { (a.to_u64() / b.to_u64()).to_i64() }
+}
+
+priv fn isqrt(n: u64) -> u64 {
+    if n < 2 { return n }
+    let bits: u64 = 0
+    let rest = n
+    while rest > 0 {
+        rest >>= 2
+        bits += 1
+    }
+    let r: u64 = 1u64 << bits
+    loop {
+        let next = (r + n / r) >> 1
+        if next >= r { break r }
+        r = next
+    }
+}
+
+/// x / sqrt(mean(x^2) + eps), in place.
+priv fn rmsnorm(mut x: [i64]) {
+    let ss: i64 = 0
+    for i in 0..EMBD { ss += x[i] * x[i] }
+    let root = isqrt(ss.to_u64() / EMBD + EPS_Q40).to_i64()
+    for i in 0..EMBD { x[i] = div(x[i] << 20, root) }
+}
+
+/// The float model's fast_exp(v), v <= 0 in Q20, answer in Q30: it writes v / ln 2 into the
+/// exponent bits of a float, which is 2^floor * (1 + fraction).
+priv fn exp_q30(v: i64) -> i64 {
+    // The float version truncates toward zero.
+    let t = -((-v * EXP_SCALE) >> 20)
+    let e = t >> 23
+    if e < -40 { return 0 }
+    let m: i64 = (1i64 << 30) + ((t - (e << 23)) << 7)
+    m >> (-e)
+}
+
+/// Logits of the token after `token` at `pos`, into `logits` (VOCAB long, Q20).
+pub fn step(w: [u16], token: u64, pos: u64, mut keys: [i64], mut vals: [i64], mut logits: [i64]) {
+    let x: [i64; 16] = [0; 16]
+    for i in 0..EMBD {
+        x[i] = (w[token * EMBD + i].to_i64() + w[WPE + pos * EMBD + i].to_i64() - 65536) << 6
+    }
+    rmsnorm(mut x)
+    let xn = x
+    rmsnorm(mut xn)
+
+    let q: [i64; 16] = [0; 16]
+    let k: [i64; 16] = [0; 16]
+    let v: [i64; 16] = [0; 16]
+    matvec(w, WQ, xn, mut q)
+    matvec(w, WK, xn, mut k)
+    matvec(w, WV, xn, mut v)
+    for i in 0..EMBD {
+        keys[pos * EMBD + i] = k[i]
+        vals[pos * EMBD + i] = v[i]
+    }
+
+    let out: [i64; 16] = [0; 16]
+    for h in 0..HEADS {
+        let hs = h * HEAD_DIM
+        let score: [i64; 16] = [0; 16]
+        let most: i64 = std.i64.MIN
+        for p in 0..=pos {
+            let at = p * EMBD + hs
+            let dot = q[hs] * keys[at] + q[hs + 1] * keys[at + 1] + q[hs + 2] * keys[at + 2]
+                + q[hs + 3] * keys[at + 3]
+            // Q40 to Q20, times the attention scale 1 / sqrt(4).
+            score[p] = dot >> 21
+            if score[p] > most { most = score[p] }
+        }
+        let total: i64 = 0
+        let sum: [i64; 4] = [0; 4]
+        for p in 0..=pos {
+            let e = exp_q30(score[p] - most)
+            total += e
+            let at = p * EMBD + hs
+            for d in 0..HEAD_DIM { sum[d] += e * vals[at + d] }
+        }
+        for d in 0..HEAD_DIM { out[hs + d] = div(sum[d], total) }
+    }
+
+    let after: [i64; 16] = [0; 16]
+    matvec(w, WO, out, mut after)
+    for i in 0..EMBD { after[i] += x[i] }
+
+    let norm = after
+    rmsnorm(mut norm)
+    let hidden: [i64; 64] = [0; 64]
+    matvec(w, FC1, norm, mut hidden)
+    for i in 0..MLP {
+        let h = hidden[i]
+        hidden[i] = if h > 0 { (h * h) >> 20 } else { 0 }
+    }
+    let back: [i64; 16] = [0; 16]
+    matvec(w, FC2, hidden, mut back)
+    for i in 0..EMBD { after[i] += back[i] }
+    matvec(w, HEAD_AT, after, mut logits)
+}
+
+/// The float model's generator (xorshift64).
+pub struct Rng { pub state: u64 }
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+/// One token drawn at temperature 0.5.
+pub fn sample(logits: [i64], mut rng: Rng) -> u64 {
+    let most: i64 = std.i64.MIN
+    for i in 0..VOCAB { if logits[i] > most { most = logits[i] } }
+    let odds: [i64; 27] = [0; 27]
+    let total: i64 = 0
+    for i in 0..VOCAB {
+        odds[i] = exp_q30((logits[i] - most) * INV_T)
+        total += odds[i]
+    }
+    // 24 bits of the draw, the precision of the float it replaces.
+    let r = ((rng.next() >> 40).to_i64() * total) >> 24
+    let below: i64 = 0
+    for i in 0..VOCAB {
+        below += odds[i]
+        if r < below { return i }
+    }
+    VOCAB - 1
+}
+
+/// The most likely token.
+pub fn best(logits: [i64]) -> u64 {
+    let at: u64 = 0
+    for i in 1..VOCAB { if logits[i] > logits[at] { at = i } }
+    at
+}

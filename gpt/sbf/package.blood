@@ -1,0 +1,18 @@
+Package {
+    name: "gpt_sbf"
+    entry: "gpt_sbf.main"
+    ffi: Ffi {
+        symbols: ["entrypoint"]
+    }
+    deps: [
+        Dep {
+            name: "gpt"
+            source: .Path { path: "../core" }
+        }
+        Dep {
+            name: "sol"
+            source: .Path { path: "../../chain/sol" }
+            allow_ffi: true
+        }
+    ]
+}

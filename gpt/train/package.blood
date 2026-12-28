@@ -1,0 +1,4 @@
+Package {
+    name: "gpt_train"
+    entry: "gpt_train.main"
+}

@@ -1,0 +1,119 @@
+namespace gpt_train
+
+// Trains the model exactly as the original does (seed 42, 20,000 steps), then writes two files:
+// the weights in Q14 for the program on chain, and what the original float decoder answers to
+// 200 inputs. Run from gpt/: see gpt/README.md.
+
+const Q14: f32 = 16384.0
+const INV_T: f32 = 2.0
+
+priv fn train(mut corpus: Corpus, tok: Tokenizer, mut rng: Rng) -> Trainer {
+    rng.shuffle(mut corpus.docs)
+    let t = Trainer.new(tok.vocab_size(), mut rng)
+    let tokens: Vec<u64> = []
+    for step in 0..NUM_STEPS {
+        let d = corpus.docs[step % corpus.docs.len()]
+        tok.encode(corpus.text.view_of()[d.from..d.to], mut tokens)
+        let _ = t.step(tokens, step, NUM_STEPS)
+    }
+    t
+}
+
+priv fn weights_source(weights: [f32]) -> str {
+    let out = "// Written by gpt/train (export.blood). 4,192 weights, Q14, biased: value = (entry - 32768) / 16384.\nnamespace gpt\n\n"
+    out.push("pub const WEIGHTS: [u16; ${weights.len()}] = [")
+    let i: u64 = 0
+    for w in weights {
+        let q = (w * Q14).round()
+        assert q >= -32768.0 && q <= 32767.0
+        out.push(if i % 16 == 0 { "\n    " } else { " " })
+        let v = q.to_i64() + 32768
+        out.push("$v,")
+        i += 1
+    }
+    out.push("\n]\n")
+    out
+}
+
+/// The original decoder, one name from the seed, at the original's temperature of 0.5.
+priv fn sampled(mut m: Decoder, tok: Tokenizer, seed: u64) -> str {
+    let rng = Rng.new(seed)
+    std.text.from_utf8_lossy(m.generate(tok, INV_T, mut rng))
+}
+
+/// The original decoder after `prefix`, taking the most likely letter each time.
+priv fn greedy(mut m: Decoder, tok: Tokenizer, prefix: [u8]) -> str {
+    let logits = Logits {}
+    let out: Vec<u8> = []
+    let id = tok.bos()
+    for pos in 0..BLOCK_SIZE {
+        m.forward(id, pos, mut logits)
+        if pos < prefix.len() {
+            id = tok.id(prefix[pos])
+        } else {
+            let best: u64 = 0
+            for i in 1..m.vocab {
+                if logits.vals[i] > logits.vals[best] { best = i }
+            }
+            id = best
+        }
+        if id == tok.bos() { break }
+        out.push(tok.char(id))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Fifteen letters: names from `at` on, run together.
+priv fn long_prefix(file: Corpus, at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = at
+    while out.len() < BLOCK_SIZE - 1 {
+        let d = file.docs[i]
+        for b in file.text.view_of()[d.from..d.to] {
+            if out.len() < BLOCK_SIZE - 1 { out.push(b) }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let names = std.sys.Fs.read("data/names.txt")?
+        let corpus = Corpus.parse(std.sys.Fs.read("data/names.txt")?)
+        let tok = Tokenizer.from_text(corpus)
+        assert tok.vocab_size() == 27 && tok.char(0) == 'a' && tok.char(25) == 'z'
+        let rng = Rng.new(42)
+        let t = train(mut corpus, tok, mut rng)
+        std.sys.write_text("core/weights.blood", weights_source(t.weights))?
+
+        let m = Decoder.new(t.layout, t.weights)
+        let out = ""
+        for seed in 1..=100u64 {
+            out.push("sample $seed ${sampled(mut m, tok, seed)}\n")
+        }
+        // 100 prefixes of one to three letters from names spread over the file.
+        let file = Corpus.parse(move names)
+        for n in 0..100u64 {
+            let d = file.docs[n * 317 + 5]
+            let take = std.num.min(1 + n % 3, d.to - d.from)
+            let prefix = file.text.view_of()[d.from..d.from + take]
+            let text = std.text.from_utf8_lossy(prefix.to_vec())
+            out.push("greedy $text ${greedy(mut m, tok, prefix)}\n")
+        }
+        // Ten of the longest inputs there are: 15 letters given, so 16 forward passes.
+        for n in 0..10u64 {
+            let prefix = long_prefix(file, n * 3000 + 11)
+            let text = std.text.from_utf8_lossy(prefix)
+            out.push("greedy $text ${greedy(mut m, tok, prefix)}\n")
+        }
+        std.sys.write_text("reference.txt", out)?
+        std.sys.Stdio.eprintln("wrote core/weights.blood and reference.txt")
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("Cannot use $p")
+            1
+        },
+    }
+}

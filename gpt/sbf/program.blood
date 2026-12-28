@@ -1,0 +1,72 @@
+namespace gpt_sbf
+
+// A GPT of 4,192 parameters that writes a name inside one Solana transaction. No accounts.
+//
+// Instruction data: u8 mode, then
+//   mode 0, sampled at temperature 0.5:   u64 seed (not 0)
+//   mode 1, most likely letter each time: u64 length, then up to 15 lowercase letters to start from
+// The program logs the name.
+
+@derive(Copy)
+enum Fault { BadInput }
+
+priv fn run(c: sol.Context) needs { sol.Log, std.mem.Arena } fails { sol.Fault, Fault } {
+    let mode = c.u8(0)?
+    let arg = c.u64(1)?
+    let prefix: [u8; 16] = [0u8; 16]
+    let given: u64 = 0
+    if mode == 1u8 {
+        if arg >= gpt.BLOCK { fail .BadInput }
+        given = arg
+        for i in 0..given {
+            prefix[i] = c.u8(9 + i)?
+            if prefix[i] < 'a' || prefix[i] > 'z' { fail .BadInput }
+        }
+    } else if mode != 0u8 || arg == 0 {
+        fail .BadInput
+    }
+
+    let keys = std.slice.new<i64>(gpt.CACHE, 0i64)
+    let vals = std.slice.new<i64>(gpt.CACHE, 0i64)
+    let logits: [i64; 27] = [0; 27]
+    let rng = gpt.Rng { state: arg }
+    let name: [u8; 16] = [0u8; 16]
+    let len: u64 = 0
+    let token = gpt.BOS
+    for pos in 0..gpt.BLOCK {
+        gpt.step(gpt.WEIGHTS, token, pos, mut keys, mut vals, mut logits)
+        token = if mode == 0u8 {
+            gpt.sample(logits, mut rng)
+        } else if pos < given {
+            prefix[pos].to_u64() - 97
+        } else {
+            gpt.best(logits)
+        }
+        if token == gpt.BOS { break }
+        name[len] = token.to_u8() + 'a'
+        len += 1
+    }
+    sol.Log.text(name[0..len])
+}
+
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe, sol.Base } {
+        provide { sol.Log.Live } {
+            provide { std.mem.Arena } {
+                try {
+                    run(sol.parse(input)?)?
+                    0u64
+                } catch {
+                    sol.Fault.ShortInstruction => sol.Fault.ShortInstruction.code(),
+                    sol.Fault.NotEnoughAccounts | sol.Fault.TooManyAccounts | sol.Fault.DuplicateAccount
+                    | sol.Fault.UnknownInstruction | sol.Fault.MissingSignature | sol.Fault.NotWritable
+                    | sol.Fault.WrongOwner | sol.Fault.ShortAccountData | sol.Fault.WrongAccount
+                    | sol.Fault.WrongProgram | sol.Fault.Insufficient | sol.Fault.Overflow | sol.Fault.AlreadyInUse
+                    | sol.Fault.CallFailed => 100u64,
+                    Fault.BadInput => 200u64,
+                }
+            }
+        }
+    }
+}
