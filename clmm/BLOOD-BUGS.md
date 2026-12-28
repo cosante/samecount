@@ -1,4 +1,4 @@
-# Compiler faults met while building clmm/ (Blood 0.0.22)
+# Compiler faults met while building clmm/ (Blood 0.0.25)
 
 None. Core, native library, Solana program and Stylus module compiled with no wrong code found: every
 answer matches Raydium's crate (see README). That is evidence about these inputs, not about the compiler.

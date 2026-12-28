@@ -12,5 +12,5 @@ cp ../bins/core/*.blood "$stage/bins/core/"
 # the verifier is a dependency of the tests only; tool/build.py cannot build a manifest that names it
 sed -i '' 's/^}$/    test_deps: [ Dep { name: "verify", source: .Blood } ]\
 }/' "$stage/maker/package.blood"
-echo 'Workspace { members: ["maker", "num", "clmm/core", "bins/core"] }' > "$stage/workspace.blood"
+echo 'Workspace { toolchain: "0.0.25", members: ["maker", "num", "clmm/core", "bins/core"] }' > "$stage/workspace.blood"
 cd "$stage/maker" && blood pkg lock >/dev/null && blood test "$@"

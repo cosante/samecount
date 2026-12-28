@@ -52,7 +52,7 @@ price records -> fair price -> risk officer -> quote -> order to the pool -> tra
 
 `decide` has no `needs` row, so the compiler refuses it the clock, file, network and random-number
 services (`refusal.sh` puts `std.time.wall_ns()` in and shows the refusal, `service_wiring`). That is
-not all of them: Blood 0.0.22 lets any function call `std.perf.now_ns()`, read process counters or
+not all of them: Blood 0.0.25 lets any function call `std.perf.now_ns()`, read process counters or
 `dbg`. `refusal.sh` refuses those by a text check, which is weaker than a type (ATTACKS.md). With none
 of them there, everything `decide` does follows from the settings and the observations, and both are
 in the journal: `replay` recomputes every decision and compares the bytes. The journal holds observations and

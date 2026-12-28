@@ -1,7 +1,7 @@
 # perp: the margin and funding maths of a perpetuals venue, in Blood
 
 One core (`core/`) that runs natively (the bot), as an Arbitrum Stylus module and as a Solana program.
-Blood 0.0.22 is **pre-alpha with known gaps in its ownership checker**. Nothing here is audited.
+Blood 0.0.25 is **pre-alpha with known gaps in its ownership checker**. Nothing here is audited.
 Local simulators only.
 
     sh perp/check.sh      # from : fetches upstream, builds everything, runs every test below
@@ -86,14 +86,14 @@ answered cases of `test/chains.mjs`:
 
 | | median | 99th percentile | largest |
 |---|---|---|---|
-| account margin, 7 positions | 26,277 | 45,821 | 65,369 |
-| funding charge | 5,418 | 8,064 | 9,424 |
-| funding rate and payment | 5,870 | 6,352 | 6,808 |
-| liquidation maths | 4,908 | 7,279 | 9,000 |
-| oracle guards | 5,241 | 5,303 | 5,345 |
-| size weights | 7,820 | 15,482 | 17,590 |
+| account margin, 7 positions | 26,454 | 46,182 | 65,851 |
+| funding charge | 5,413 | 8,058 | 9,409 |
+| funding rate and payment | 5,860 | 6,342 | 6,798 |
+| liquidation maths | 4,905 | 7,294 | 9,022 |
+| oracle guards | 5,238 | 5,300 | 5,342 |
+| size weights | 7,866 | 15,528 | 17,636 |
 
-One agent fill on the venue (margin computed before and after, mandate, state written): **17,028 CU**.
+One agent fill on the venue (margin computed before and after, mandate, state written): **17,036 CU**.
 
 | Build (`tool/build.py`) | Bytes | After brotli |
 |---|---|---|

@@ -7,7 +7,7 @@ Commands run from `maker/`.
 
 ## Open, worst first
 
-1. **The compiler does not keep a clock out of the decision.** In Blood 0.0.22 `std.perf.now_ns()`,
+1. **The compiler does not keep a clock out of the decision.** In Blood 0.0.25 `std.perf.now_ns()`,
    `std.perf.thread_id()`, `std.perf.heap_bytes()`, `std.perf.HwCounters.open()` and `dbg` need no
    `needs` row, so a function with none can read the time and behave differently on replay. Smallest
    example, `blood check` answers `ok`:

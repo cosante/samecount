@@ -8,6 +8,7 @@
 | anomalyco/blood (compiler and std, linked into every build) | build time | MIT; ships UNICODE-LICENSE.txt for its Unicode data | in the Blood release |
 | IBM Plex Mono | brand/fonts | SIL OFL 1.1 | brand/fonts/OFL-IBMPlexMono.txt |
 | Schibsted Grotesk | brand/fonts | SIL OFL 1.1 | brand/fonts/OFL-SchibstedGrotesk.txt |
+| vixhal-baraiya/microgpt-blood at 4047c58: model, training and float decoder; data/names.txt | gpt/train, gpt/core, gpt/data | MIT, Copyright (c) 2026 Vishal (TheVixhal) | gpt/LICENSE.microgpt-blood |
 
 tool/stylus_check.py is written here from the rules in OffchainLabs/nitro at b72783f5. The rules were read;
 no code was copied. Nitro is under the Business Source License.

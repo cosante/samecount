@@ -6,7 +6,7 @@ active, the fee rises with volatility, and liquidity goes in as Spot, Curve or B
 program for the bot (`native/`), so `quote` gives a bot the number the chain will give it for the same
 pool state and time (the fee depends on the time).
 
-Blood 0.0.22 is pre-alpha with known gaps in its ownership checker. Nothing here is audited. It has run
+Blood 0.0.25 is pre-alpha with known gaps in its ownership checker. Nothing here is audited. It has run
 only in litesvm and a mock Stylus host. Test networks only, no real money. Known open problems, worst
 first: `ATTACKS.md`.
 
@@ -102,21 +102,21 @@ the host functions on the mock, not gas; Stylus ink and gas are **not measured**
 
 | Instruction | Solana compute units | Bins crossed | Stylus storage reads | writes |
 |---|---|---|---|---|
-| open a pool (32 prices) | 77,159 | | | |
-| add, 1 bin (active) | 12,967 | | 11 | 6 |
-| add, 9 bins | 29,038 | | 20 | 22 |
-| add, 32 bins | 81,200 | | 51 | 68 |
-| swap inside one bin | 11,941 | 0 | 42 | 36 |
-| swap | 20,670 | 3 | 42 | 36 |
-| swap | 62,173 | 18 | 42 | 36 |
-| remove, 1 bin | 10,013 | | 43 | 37 |
-| remove, 32 bins | 33,468 | | 74 | 68 |
+| open a pool (32 prices) | 77,277 | | | |
+| add, 1 bin (active) | 12,970 | | 11 | 6 |
+| add, 9 bins | 29,050 | | 20 | 22 |
+| add, 32 bins | 81,252 | | 51 | 68 |
+| swap inside one bin | 11,974 | 0 | 42 | 36 |
+| swap | 20,847 | 3 | 42 | 36 |
+| swap | 63,070 | 18 | 42 | 36 |
+| remove, 1 bin | 10,007 | | 43 | 37 |
+| remove, 32 bins | 33,582 | | 74 | 68 |
 
 | Build | Bytes | After brotli (11) |
 |---|---|---|
-| Solana program | 60,648 | 14,237 |
-| Stylus module | 30,455 | 10,537 (passes `tool/stylus_check.py`) |
-| native replay program | 168,051 | 49,999 |
+| Solana program | 60,184 | 14,066 |
+| Stylus module | 30,825 | 10,317 (passes `tool/stylus_check.py`) |
+| native replay program | 168,467 | 53,646 |
 
 No comparison with a Rust implementation was made, so nothing is claimed about speed.
 

@@ -26,6 +26,7 @@ TOOL = ROOT / "tool"
 LLVM = Path(os.environ.get("LLVM_BIN", "/opt/homebrew/opt/llvm/bin"))
 SOLANA = Path(os.environ.get("SOLANA_LLVM_BIN", Path.home() / ".cache/solana/v1.57/platform-tools/llvm/bin"))
 WASM_OPT = shutil.which("wasm-opt")
+BLOOD_VERSION = "0.0.25"  # the release everything here is proven on; `blood toolchain install` gets it
 HEAP = 0x3_0000_0000
 HEAP_END = HEAP + 32 * 1024
 STATE_AT = HEAP + 16
@@ -88,7 +89,7 @@ def stage(package, target):
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, copy)
     listed = ", ".join(f'"{m}"' for m in members)
-    (where / "workspace.blood").write_text(f"Workspace {{\n    members: [{listed}]\n}}\n")
+    (where / "workspace.blood").write_text(f'Workspace {{\n    toolchain: "{BLOOD_VERSION}"\n    members: [{listed}]\n}}\n')
     return where, where / members[0]
 
 

@@ -4,7 +4,7 @@ One pool, written once (`core/`), used three ways: a C library for a bot (`nativ
 (`sbf/`) and an Arbitrum Stylus module (`stylus/`). Its answers are Raydium's to the unit, checked
 against Raydium's own code.
 
-Blood is pre-alpha (0.0.22) with known gaps in its ownership checker. Nothing here is audited. Local
+Blood is pre-alpha (0.0.25) with known gaps in its ownership checker. Nothing here is audited. Local
 simulators only; no real money.
 
 ## What it does
@@ -46,33 +46,34 @@ unchanged. The account handling around them (`oracle/src/ray.rs`) is ours, writt
 `open_position.rs` and `decrease_liquidity.rs`.
 
 ## Measurements
-Compute units of a whole instruction (budget instruction taken off), SPL transfers included:
+Compute units of a whole instruction (budget instruction taken off), SPL transfers included, Blood 0.0.25
+(28 December 2026; Raydium's column below was measured on 25 December):
 
 | Instruction | runs | min | median | max |
 |---|---|---|---|---|
-| create | 4 | 7,289 | 7,289 | 7,289 |
-| open | 66 | 11,219 | 18,329 | 30,695 |
-| add | 38 | 13,390 | 17,631 | 19,442 |
-| remove or collect | 42 | 7,869 | 17,653 | 29,106 |
-| swap | 342 | 18,767 | 22,692 | 117,318 |
+| create | 4 | 7,288 | 7,288 | 7,288 |
+| open | 66 | 11,283 | 19,378 | 37,820 |
+| add | 38 | 13,471 | 17,734 | 19,545 |
+| remove or collect | 42 | 7,901 | 17,719 | 34,295 |
+| swap | 342 | 18,796 | 22,728 | 118,010 |
 
 The same swaps, same pool state, on both programs:
 
 | Initialised ticks crossed | Raydium's program | Blood pool |
 |---|---|---|
-| 2 | 41,680 / 49,060 | 28,311 / 34,863 |
-| 3 | 55,071 / 56,762 | 41,074 / 43,152 |
-| 5 | 70,556 / 72,169 | 57,426 / 59,475 |
-| 9 | 101,218 / 102,509 | 91,208 / 92,415 |
-| 12 | 124,008 / 125,361 | 115,586 / 117,318 |
+| 2 | 41,680 / 49,060 | 28,458 / 34,987 |
+| 3 | 55,071 / 56,762 | 41,346 / 43,334 |
+| 5 | 70,556 / 72,169 | 57,852 / 59,767 |
+| 9 | 101,218 / 102,509 | 91,948 / 92,933 |
+| 12 | 124,008 / 125,361 | 116,566 / 118,010 |
 
 This is not a like-for-like race. Raydium's program also checks Anchor accounts, writes a price oracle,
 emits events and carries dynamic fees, limit orders and rewards; ours does none of that. The gap shrinks
-as ticks are crossed (13,400 to 14,200 units at 2 ticks, 8,000 to 8,400 at 12), so per tick ours costs more.
+as ticks are crossed (13,200 to 14,100 units at 2 ticks, 7,300 to 7,400 at 12), so per tick ours costs more.
 
 | Size | bytes |
 |---|---|
-| `sbf.so` | 80,624 |
+| `sbf.so` | 78,656 |
 | Raydium's `raydium_clmm.so` (all its features) | 1,282,520 |
 | `stylus.wasm` | 39,635; 12,809 after brotli (Stylus' limit is 24,576) |
 

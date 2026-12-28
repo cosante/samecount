@@ -2,7 +2,7 @@
 # What keeps the decision replayable, in two parts, because the compiler does only one of them.
 #  1. A service the decision does not hold is refused by the compiler: put `std.time.wall_ns()` into
 #     `decide` in a throw-away copy and the build must say std.sys.Clock is missing.
-#  2. `std.perf` (a clock, process counters), `dbg` and `asm` need no row in Blood 0.0.22, so the
+#  2. `std.perf` (a clock, process counters), `dbg` and `asm` need no row in Blood 0.0.25, so the
 #     compiler accepts them there (ATTACKS.md). This script refuses them by their names in the sources
 #     the decision is made of. A text check, not a type.
 cd "$(dirname "$0")" || exit 1

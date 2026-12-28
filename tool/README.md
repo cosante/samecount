@@ -1,4 +1,4 @@
-# tool/build.py, chain/, num/ (Blood 0.0.22: pre-alpha, gaps in its ownership checker, unaudited; test networks only)
+# tool/build.py, chain/, num/ (Blood 0.0.25: pre-alpha, gaps in its ownership checker, unaudited; test networks only)
 From the repository root: `python3 tool/build.py <folder> --for sbf|stylus|native [--lib]|test` Run tests with `node x.mjs`.
 Your folder: package.blood with `entry: "<ns>.main"` and path deps; write no `main` (the tool adds it); output in `<folder>/out/`.
 chain/sol: `parse(input)`, rights `Reads Writes Tokens Calls Log Clock`, each with `.Live`. chain/stylus: `Reads Writes Env Out Tokens Calls`, `stylus.Base`.

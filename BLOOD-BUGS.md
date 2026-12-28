@@ -1,4 +1,4 @@
-# Compiler faults met (Blood 0.0.22)
+# Compiler faults met (Blood 0.0.25)
 One line per fault, with the smallest example that shows it. A refusal with a clear diagnostic is not a fault.
 
 None met so far while building tool/, chain/ and num/ (25 December 2026). Faults and gaps met in other
